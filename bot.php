@@ -37,6 +37,13 @@ $eodSummary = [
 ];
 
 while (true) {
+     $now = date('H:i:s');
+
+    // Sham 03:15 PM par market band hone se pehle bot ko automatic stop karein
+    if ($now >= '15:15:00') {
+        echo "[{$now}] 🔔 Market Closing Time (03:15 PM). Stopping Stocks Bot cleanly...\n";
+        break;
+    }
     $currentTime = date('H:i:s');
 
     // 1. Subah 09:20:00 AM tak market stabilize hone ka intezar
