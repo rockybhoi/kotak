@@ -1,0 +1,37 @@
+name: Nifty Expiry Hero-Zero Bot
+
+on:
+  schedule:
+    # UTC 07:59 = IST 01:29 PM (Har Tuesday ko automatic chalega)
+    - cron: '59 7 * * 2'
+  workflow_dispatch: # Isse aap kabhi bhi "Run workflow" button dabakar manual test kar sakte hain
+
+permissions:
+  contents: write
+
+jobs:
+  run-herozero-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120 # 2 ghante tak (1:29 PM se 3:15 PM tak) bot ko zinda rakhega
+
+    steps:
+      - name: Checkout Repository Code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2 with cURL
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, json, mbstring
+
+      - name: Run Hero-Zero Bot
+        run: php hero_zero_bot.php
+
+      - name: Save Trade Logs to GitHub
+        if: always()
+        run: |
+          git config --local user.email "bot@github.com"
+          git config --local user.name "HeroZero Bot"
+          git add logs/
+          git commit -m "Auto-save Hero-Zero logs $(date +'%Y-%m-%d')" || echo "No new logs"
+          git push
