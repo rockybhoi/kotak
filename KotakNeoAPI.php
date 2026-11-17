@@ -957,4 +957,225 @@ class KotakNeoAPI
 
         return null;
     }
+    // 16. AUTO-DETECT TODAY'S EXPIRY INDEX (NIFTY vs SENSEX)
+    public function detectTodaysExpiryIndex()
+    {
+        $todayStr = date('Y-m-d');
+        $todayStart = strtotime($todayStr . ' 00:00:00');
+        $todayEnd   = strtotime($todayStr . ' 23:59:59');
+
+        // 1. Check NIFTY in nse_fo CSV
+        $nseCsv = $this->downloadMasterCsv('nse_fo');
+        if ($nseCsv && $this->hasExpiryToday($nseCsv, 'NIFTY', 'OPTIDX', $todayStart, $todayEnd)) {
+            return ['index' => 'NIFTY', 'segment' => 'nse_fo', 'step' => 50, 'spike' => 12, 'csv' => $nseCsv];
+        }
+
+        // 2. Check SENSEX in bse_fo CSV
+        $bseCsv = $this->downloadMasterCsv('bse_fo');
+        if ($bseCsv && $this->hasExpiryToday($bseCsv, 'SENSEX', 'IO', $todayStart, $todayEnd)) {
+            return ['index' => 'SENSEX', 'segment' => 'bse_fo', 'step' => 100, 'spike' => 35, 'csv' => $bseCsv];
+        }
+
+        return null; // Aaj kisi ki expiry nahi hai
+    }
+
+    private function downloadMasterCsv($segName)
+    {
+        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
+        if (!is_dir($folder)) mkdir($folder, 0777, true);
+        $csvFile = "{$folder}/{$segName}_" . date('Y-m-d') . ".csv";
+
+        if (file_exists($csvFile) && filesize($csvFile) > 10000) return $csvFile;
+
+        $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
+        $headers = ['Authorization: ' . $this->config['access_token'], 'neo-fin-key: neotradeapi'];
+        $res = $this->request('GET', $url, $headers);
+        $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
+
+        foreach ($paths as $p) {
+            if (stripos($p, $segName) !== false) {
+                $ch = curl_init($p);
+                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+                curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+                $data = curl_exec($ch);
+                curl_close($ch);
+                if ($data && strlen($data) > 10000) {
+                    file_put_contents($csvFile, $data);
+                    return $csvFile;
+                }
+            }
+        }
+        return null;
+    }
+
+    private function hasExpiryToday($csvFile, $symbolName, $instType, $startTs, $endTs)
+    {
+        $h = fopen($csvFile, 'r');
+        $header = array_map('trim', fgetcsv($h));
+        $colName = array_search('pSymbolName', $header);
+        $colInst = array_search('pInstType', $header);
+        $colExp  = array_search('lExpiryDate', $header);
+
+        while (($r = fgetcsv($h)) !== false) {
+            if (!isset($r[$colName], $r[$colExp])) continue;
+            if (trim($r[$colName]) === $symbolName && (!isset($r[$colInst]) || in_array(trim($r[$colInst]), ['OPTIDX', 'IO']))) {
+                $expRaw = (int)$r[$colExp];
+                $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
+                if ($expTs >= $startTs && $expTs <= $endTs) {
+                    fclose($h);
+                    return true;
+                }
+            }
+        }
+        fclose($h);
+        return false;
+    }
+
+    // 17. UNIVERSAL INDEX LTP (NIFTY ya SENSEX Current Future se Exact Live Price)
+    private $activeIndexToken = null;
+    public function getUniversalIndexLTP($cfg)
+    {
+        $headers = [
+            'Authorization: ' . $this->config['access_token'],
+            'Auth: ' . $this->tradingToken,
+            'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi',
+            'Content-Type: application/json'
+        ];
+
+        if ($this->activeIndexToken === null) {
+            $h = fopen($cfg['csv'], 'r');
+            $header = array_map('trim', fgetcsv($h));
+            $colTok  = array_search('pSymbol', $header);
+            $colName = array_search('pSymbolName', $header);
+            $colInst = array_search('pInstType', $header);
+            $colExp  = array_search('lExpiryDate', $header);
+            $nowTs   = strtotime(date('Y-m-d') . ' 00:00:00');
+            $futs    = [];
+
+            while (($r = fgetcsv($h)) !== false) {
+                if (!isset($r[$colName], $r[$colInst])) continue;
+                if (trim($r[$colName]) === $cfg['index'] && in_array(trim($r[$colInst]), ['FUTIDX', 'IF'])) {
+                    $expRaw = (int)$r[$colExp];
+                    $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
+                    if ($expTs >= $nowTs) {
+                        $futs[] = ['token' => trim($r[$colTok]), 'expiry' => $expTs];
+                    }
+                }
+            }
+            fclose($h);
+            if (!empty($futs)) {
+                usort($futs, fn($a, $b) => $a['expiry'] <=> $b['expiry']);
+                $first = reset($futs);
+                $this->activeIndexToken = $first['token'];
+            }
+        }
+
+        if (!$this->activeIndexToken) return null;
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("{$cfg['segment']}|{$this->activeIndexToken}") . "/ltp";
+        $res = $this->request('GET', $url, $headers);
+        $firstRes = is_array($res) ? reset($res) : null;
+        return isset($firstRes['ltp']) ? (float)$firstRes['ltp'] : null;
+    }
+
+    // 18. UNIVERSAL HERO-ZERO STRIKE FINDER (NIFTY & SENSEX Dono Ke Liye)
+    public function getUniversalHeroZeroOption($cfg, $indexLtp, $optionType = 'CE', $minPrem = 1, $maxPrem = 25)
+    {
+        $step = $cfg['step'];
+        $atmStrike = (int)(round($indexLtp / $step) * $step);
+        $candidateStrikes = [];
+        for ($i = 0; $i <= 15; $i++) {
+            $candidateStrikes[] = ($optionType === 'CE') ? ($atmStrike + ($i * $step)) : ($atmStrike - ($i * $step));
+        }
+
+        $h = fopen($cfg['csv'], 'r');
+        $header = array_map('trim', fgetcsv($h));
+        $colToken   = array_search('pSymbol', $header);
+        $colTrdSym  = array_search('pTrdSymbol', $header);
+        $colName    = array_search('pSymbolName', $header);
+        $colOptType = array_search('pOptionType', $header);
+        $colStrike  = array_search('dStrikePrice;', $header) !== false ? array_search('dStrikePrice;', $header) : array_search('dStrikePrice', $header);
+        $colExpiry  = array_search('lExpiryDate', $header);
+        $colLot     = array_search('lLotSize', $header);
+
+        $contractsByStrike = [];
+        $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
+
+        while (($r = fgetcsv($h)) !== false) {
+            if (!isset($r[$colName], $r[$colOptType], $r[$colStrike])) continue;
+            if (trim($r[$colName]) === $cfg['index'] && trim($r[$colOptType]) === $optionType) {
+                $actualStrike = (int)round((float)$r[$colStrike] / 100);
+                if (in_array($actualStrike, $candidateStrikes)) {
+                    $expRaw = (int)$r[$colExpiry];
+                    $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
+                    if ($expTs >= $nowTs) {
+                        $contractsByStrike[$actualStrike][] = [
+                            'token'   => trim($r[$colToken]),
+                            'symbol'  => trim($r[$colTrdSym]),
+                            'strike'  => $actualStrike,
+                            'type'    => $optionType,
+                            'lotSize' => isset($r[$colLot]) ? (int)$r[$colLot] : ($cfg['index'] === 'NIFTY' ? 65 : 20),
+                            'expiry'  => $expTs
+                        ];
+                    }
+                }
+            }
+        }
+        fclose($h);
+
+        $nearestContracts = [];
+        $queryParts = [];
+        foreach ($candidateStrikes as $st) {
+            $stKey = (int)$st;
+            if (!empty($contractsByStrike[$stKey])) {
+                usort($contractsByStrike[$stKey], fn($a, $b) => $a['expiry'] <=> $b['expiry']);
+                $c = reset($contractsByStrike[$stKey]);
+                $tokKey = (string)$c['token'];
+                $nearestContracts[$tokKey] = $c;
+                $queryParts[] = "{$cfg['segment']}|{$tokKey}";
+            }
+        }
+
+        if (empty($queryParts)) return null;
+
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $queryParts)) . "/ltp";
+        $headers = [
+            'Authorization: ' . $this->config['access_token'],
+            'Auth: ' . $this->tradingToken,
+            'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi',
+            'Content-Type: application/json'
+        ];
+        $res = $this->request('GET', $url, $headers);
+        $items = is_array($res) ? $res : [];
+
+        foreach ($items as $item) {
+            if (!is_array($item)) continue;
+            $tok = (string)($item['exchange_token'] ?? '');
+            $ltp = (float)($item['ltp'] ?? 0);
+            if ($tok && isset($nearestContracts[$tok]) && $ltp >= $minPrem && $ltp <= $maxPrem) {
+                $contract = $nearestContracts[$tok];
+                $contract['ltp'] = $ltp;
+                return $contract;
+            }
+        }
+        return null;
+    }
+
+    // 19. UNIVERSAL OPTION LTP (nse_fo ya bse_fo)
+    public function getUniversalOptionLTP($segment, $token)
+    {
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("{$segment}|{$token}") . "/ltp";
+        $headers = [
+            'Authorization: ' . $this->config['access_token'],
+            'Auth: ' . $this->tradingToken,
+            'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi',
+            'Content-Type: application/json'
+        ];
+        $res = $this->request('GET', $url, $headers);
+        $first = is_array($res) ? reset($res) : null;
+        return isset($first['ltp']) ? (float)$first['ltp'] : null;
+    }
 }

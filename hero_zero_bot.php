@@ -1,39 +1,50 @@
 <?php
-// hero_zero_bot.php - Expiry Day Fast Hero-Zero Scalping Bot with Detailed Trade Log & P&L Counter
+// hero_zero_bot.php - Multi-Index Auto-Expiry Hero-Zero Scalping Bot (NIFTY & SENSEX)
 date_default_timezone_set('Asia/Kolkata');
 require_once 'KotakNeoAPI.php';
 
 $config = require 'config.php';
 $api = new KotakNeoAPI($config);
 
-// Dedicated Log File Setup
 $logDir = __DIR__ . '/logs';
 if (!is_dir($logDir)) mkdir($logDir, 0777, true);
 $logFile = $logDir . '/hero_zero_' . date('Y-m-d') . '.log';
 
-function logMsg(string $message, string $logFile): void
+function logMsg($message, $logFile)
 {
     echo $message;
     file_put_contents($logFile, $message, FILE_APPEND);
 }
 
-function roundToTick(float $price, float $tick = 0.05): float
+function roundToTick($price, $tick = 0.05)
 {
     return round(round($price / $tick) * $tick, 2);
 }
 
-$modeLabel = $config['paper_trade'] ? 'PAPER TRADING (VIRTUAL HERO-ZERO)' : 'LIVE REAL MONEY HERO-ZERO';
-logMsg("=================================================================\n", $logFile);
-logMsg("  NIFTY 50 EXPIRY HERO-ZERO FAST SCALPING BOT\n", $logFile);
-logMsg("  Mode: {$modeLabel} | Date: " . date('d-M-Y') . "\n", $logFile);
-logMsg("=================================================================\n\n", $logFile);
-
 try {
     $api->login();
-    logMsg("[" . date('H:i:s') . "] ✅ Login Successful! Server: {$api->baseUrl}\n", $logFile);
 } catch (Exception $e) {
     die("[" . date('H:i:s') . "] ❌ Startup Login Error: " . $e->getMessage() . "\n");
 }
+
+// AUTO-DETECT TODAY'S EXPIRY INDEX (NIFTY vs SENSEX)
+$expiryCfg = $api->detectTodaysExpiryIndex();
+
+if (!$expiryCfg) {
+    logMsg("[" . date('H:i:s') . "] ℹ️ Aaj (" . date('d-M-Y l') . ") kisi bhi Index (NIFTY / SENSEX) ki expiry nahi hai. Bot exit ho raha hai.\n", $logFile);
+    exit;
+}
+
+$idxName = $expiryCfg['index'];
+$segName = $expiryCfg['segment'];
+$minSpike = $expiryCfg['spike'];
+$modeLabel = $config['paper_trade'] ? 'PAPER TRADING (VIRTUAL HERO-ZERO)' : 'LIVE REAL MONEY HERO-ZERO';
+
+logMsg("=================================================================\n", $logFile);
+logMsg("  {$idxName} EXPIRY HERO-ZERO FAST SCALPING BOT (AUTO-DETECTED)\n", $logFile);
+logMsg("  Mode: {$modeLabel} | Date: " . date('d-M-Y l') . "\n", $logFile);
+logMsg("=================================================================\n\n", $logFile);
+logMsg("[" . date('H:i:s') . "] 🎯 Aaj {$idxName} ({$segName}) ki Expiry hai! Spike Trigger: {$minSpike} pts\n", $logFile);
 
 $currentMin = null;
 $liveCandle = null;
@@ -43,23 +54,19 @@ $tradesCount = 0;
 $winsCount   = 0;
 $lossCount   = 0;
 $netPnl      = 0.0;
-$maxTrades   = 3; // Expiry day par max 3 Hero-Zero shots
+$maxTrades   = 3;
 
 while (true) {
     $now = date('H:i:s');
 
-    // 1. Sham 03:12 PM par Auto Square-Off
     if ($now >= '15:12:00') {
         logMsg("\n[{$now}] 🔔 Expiry Closing Time (15:12). Closing any active position...\n", $logFile);
         if ($activePos) {
-            $exitLtp = $api->getOptionLTP($activePos['token']) ?: $activePos['entry'];
+            $exitLtp = $api->getUniversalOptionLTP($segName, $activePos['token']) ?: $activePos['entry'];
             if ($activePos['sl_order_id']) $api->cancelOrder($activePos['sl_order_id']);
-            $api->placeOrder($activePos['symbol'], $activePos['qty'], 'S', 'MKT', '0', '0');
+            $api->placeOrder($activePos['symbol'], $activePos['qty'], 'S', 'MKT', '0', '0', $segName);
 
-            $entryPrice = is_numeric($activePos['entry']) ? (float) $activePos['entry'] : 0.0;
-            $exitPrice = is_numeric($exitLtp) ? (float) $exitLtp : $entryPrice;
-            $quantity = is_numeric($activePos['qty']) ? (int) $activePos['qty'] : 0;
-            $pnl = round(($exitPrice - $entryPrice) * $quantity, 2);
+            $pnl = round(($exitLtp - $activePos['entry']) * $activePos['qty'], 2);
             $netPnl += $pnl;
             if ($pnl >= 0) $winsCount++;
             else $lossCount++;
@@ -76,62 +83,55 @@ while (true) {
         break;
     }
 
-    // 2. Nifty Live LTP Fetch
-    $niftyLtp = $api->getNiftyIndexLTP();
-    if (!$niftyLtp) {
+    $indexLtp = $api->getUniversalIndexLTP($expiryCfg);
+    if (!$indexLtp) {
         sleep(2);
         continue;
     }
 
-    // 3. 1-Minute Fast Candle Builder
     $minKey = date('H:i');
     if ($currentMin === null) {
         $currentMin = $minKey;
-        $liveCandle = ['time' => $minKey, 'open' => $niftyLtp, 'high' => $niftyLtp, 'low' => $niftyLtp, 'close' => $niftyLtp];
-        logMsg("[{$now}] 🕯️ Tracking 1-Min Candle [{$minKey}] | Nifty: {$niftyLtp}\n", $logFile);
+        $liveCandle = ['time' => $minKey, 'open' => $indexLtp, 'high' => $indexLtp, 'low' => $indexLtp, 'close' => $indexLtp];
+        logMsg("[{$now}] 🕯️ Tracking 1-Min Candle [{$minKey}] | {$idxName}: {$indexLtp}\n", $logFile);
     } elseif ($minKey !== $currentMin) {
         $closedCandle = $liveCandle;
         $move = round($closedCandle['close'] - $closedCandle['open'], 2);
-        $absMove = abs($move);
         $color = ($move >= 0) ? 'GREEN 🟢' : 'RED 🔴';
 
         logMsg("[{$now}] 🕯️ 1M CLOSED [{$closedCandle['time']}] {$color} | O:{$closedCandle['open']} H:{$closedCandle['high']} L:{$closedCandle['low']} C:{$closedCandle['close']} (Move: {$move} pts)\n", $logFile);
 
-        // Nayi candle start
         $currentMin = $minKey;
-        $liveCandle = ['time' => $minKey, 'open' => $niftyLtp, 'high' => $niftyLtp, 'low' => $niftyLtp, 'close' => $niftyLtp];
+        $liveCandle = ['time' => $minKey, 'open' => $indexLtp, 'high' => $indexLtp, 'low' => $indexLtp, 'close' => $indexLtp];
 
-        // 4. HERO-ZERO ENTRY LOGIC (1:30 PM se 3:05 PM ke beech, 12+ points sudden momentum spike)
         if (!$activePos && $tradesCount < $maxTrades && $now >= '13:30:00' && $now <= '15:05:00') {
             $signal = null;
             $buyReason = '';
 
-            if ($move >= 12) {
+            if ($move >= $minSpike) {
                 $signal = 'CE';
-                $buyReason = "Bullish Expiry Spike (+{$move} pts in 1-Min Candle from {$closedCandle['open']} to {$closedCandle['close']})";
-            } elseif ($move <= -12) {
+                $buyReason = "{$idxName} Bullish Expiry Spike (+{$move} pts in 1-Min Candle)";
+            } elseif ($move <= -$minSpike) {
                 $signal = 'PE';
-                $buyReason = "Bearish Expiry Breakdown ({$move} pts in 1-Min Candle from {$closedCandle['open']} to {$closedCandle['close']})";
+                $buyReason = "{$idxName} Bearish Expiry Breakdown ({$move} pts in 1-Min Candle)";
             }
 
             if ($signal) {
-                logMsg("[{$now}] ⚡ HERO-ZERO SIGNAL ({$signal})! Scanning ₹12-₹25 expiry strikes...\n", $logFile);
-                $opt = $api->getHeroZeroOption($niftyLtp, $signal, 12, 25);
+                $minPrem = ($now >= '14:15:00') ? 1.0 : 10.0;
+                $maxPrem = 25.0;
+
+                logMsg("[{$now}] ⚡ HERO-ZERO SIGNAL ({$idxName} {$signal})! Scanning ₹{$minPrem}-₹{$maxPrem} strikes...\n", $logFile);
+                $opt = $api->getUniversalHeroZeroOption($expiryCfg, $indexLtp, $signal, $minPrem, $maxPrem);
 
                 if ($opt) {
-                    $entryLtp = $api->getOptionLTP($opt['token']);
-                    if (!$entryLtp) {
-                        logMsg("[{$now}] ⚠️ Could not fetch option LTP for {$opt['symbol']}; skipping entry.\n", $logFile);
-                        continue;
-                    }
+                    $entryLtp = $opt['ltp'];
                     $qty = $opt['lotSize'];
-                    $sl = roundToTick($entryLtp * 0.60);     // 40% Initial Stop-Loss
-                    $target = roundToTick($entryLtp * 2.50); // 2.5x Hero Target
-                    $totalCost = (float) $entryLtp * (int) $qty;
+                    $sl = ($entryLtp <= 3.0) ? roundToTick(max(0.25, $entryLtp * 0.50)) : roundToTick($entryLtp * 0.60);
+                    $target = roundToTick($entryLtp * 2.50);
 
-                    $buyRes = $api->placeOrder($opt['symbol'], $qty, 'B', 'MKT', '0', '0');
+                    $buyRes = $api->placeOrder($opt['symbol'], $qty, 'B', 'MKT', '0', '0', $segName);
                     if (isset($buyRes['nOrdNo'])) {
-                        $slRes = $api->placeOrder($opt['symbol'], $qty, 'S', 'SL-M', '0', $sl);
+                        $slRes = $api->placeOrder($opt['symbol'], $qty, 'S', 'SL-M', '0', $sl, $segName);
                         $tradesCount++;
 
                         $activePos = [
@@ -143,72 +143,78 @@ while (true) {
                             'highest_ltp' => $entryLtp,
                             'sl'          => $sl,
                             'target'      => $target,
+                            'cost_locked' => false,
                             'reason'      => $buyReason,
                             'sl_order_id' => $slRes['nOrdNo'] ?? null
                         ];
 
                         logMsg("\n=================================================================\n", $logFile);
-                        logMsg("🚀 TRADE #{$tradesCount} OPENED (HERO-ZERO BUY)\n", $logFile);
+                        logMsg("🚀 TRADE #{$tradesCount} OPENED ({$idxName} HERO-ZERO BUY)\n", $logFile);
                         logMsg("   Time         : {$now}\n", $logFile);
                         logMsg("   Contract     : {$opt['symbol']} ({$signal}) | Qty: {$qty}\n", $logFile);
-                        logMsg("   Buy Price    : ₹{$entryLtp} (Total Cost: ₹{$totalCost})\n", $logFile);
+                        logMsg("   Buy Price    : ₹{$entryLtp} (Total Cost: ₹" . round($entryLtp * $qty, 2) . ")\n", $logFile);
                         logMsg("   Initial SL   : ₹{$sl} | Hero Target: ₹{$target}\n", $logFile);
                         logMsg("   Kyun Buy Kiya: {$buyReason}\n", $logFile);
                         logMsg("=================================================================\n\n", $logFile);
                     }
                 } else {
-                    logMsg("[{$now}] ⚠️ No ₹12-₹25 {$signal} strike found right now, waiting for next setup.\n", $logFile);
+                    logMsg("[{$now}] ⚠️ No ₹{$minPrem}-₹{$maxPrem} {$signal} strike found right now.\n", $logFile);
                 }
             }
         }
     } else {
-        if ($niftyLtp > $liveCandle['high']) $liveCandle['high'] = $niftyLtp;
-        if ($niftyLtp < $liveCandle['low'])  $liveCandle['low']  = $niftyLtp;
-        $liveCandle['close'] = $niftyLtp;
+        if ($indexLtp > $liveCandle['high']) $liveCandle['high'] = $indexLtp;
+        if ($indexLtp < $liveCandle['low'])  $liveCandle['low']  = $indexLtp;
+        $liveCandle['close'] = $indexLtp;
     }
 
-    // 5. FAST 1-SECOND TRAILING STOP-LOSS & TARGET ENGINE
     if ($activePos) {
-        $optLtp = $api->getOptionLTP($activePos['token']);
+        $optLtp = $api->getUniversalOptionLTP($segName, $activePos['token']);
         if ($optLtp) {
             $exitReason = null;
             $exitPrice  = $optLtp;
 
-            // Check Stop-Loss / Trailing SL Hit
             if ($optLtp <= $activePos['sl']) {
                 $exitPrice = $activePos['sl'];
                 $exitReason = ($exitPrice >= $activePos['entry'])
-                    ? "Trailing Stop-Loss Hit (Profit Locked above Buy Price)"
-                    : "Initial Stop-Loss Hit (Risk Protected at ₹{$activePos['sl']})";
-            }
-            // Check 2.5x Hero Target Hit
-            elseif ($optLtp >= $activePos['target']) {
+                    ? "🔒 Trailing Stop-Loss Hit (Profit Locked above Buy Price ₹{$activePos['entry']})"
+                    : "🛡️ Initial Stop-Loss Hit (Risk Protected at ₹{$activePos['sl']})";
+            } elseif ($optLtp >= $activePos['target']) {
                 if ($activePos['sl_order_id']) $api->cancelOrder($activePos['sl_order_id']);
-                $api->placeOrder($activePos['symbol'], $activePos['qty'], 'S', 'MKT', '0', '0');
+                $api->placeOrder($activePos['symbol'], $activePos['qty'], 'S', 'MKT', '0', '0', $segName);
                 $exitReason = "🎯 2.5x HERO TARGET HIT at ₹{$optLtp}!";
-            }
-            // Fast Trailing SL Shift (Har ₹3 option jump par SL upar khiskayein)
-            elseif ($optLtp > $activePos['highest_ltp']) {
+            } elseif ($optLtp > $activePos['highest_ltp']) {
                 $activePos['highest_ltp'] = $optLtp;
-                $newSL = roundToTick($activePos['highest_ltp'] - 3.50); // Peak se ₹3.50 peeche trail karega
-                if ($newSL >= ($activePos['sl'] + 1.50) && $newSL < $optLtp) {
-                    logMsg("[{$now}] 📈 [FAST TSL] {$activePos['symbol']} jumped to ₹{$optLtp} -> SL shifted: ₹{$activePos['sl']} ➔ ₹{$newSL}\n", $logFile);
-                    if ($activePos['sl_order_id']) {
-                        $api->modifyOrder($activePos['sl_order_id'], $activePos['symbol'], $activePos['qty'], $newSL);
+                $gainPct = (($optLtp - $activePos['entry']) / $activePos['entry']) * 100;
+
+                if ($gainPct >= 20 && !$activePos['cost_locked']) {
+                    $noLossSL = roundToTick($activePos['entry'] * 1.03);
+                    if ($noLossSL > $activePos['sl'] && $noLossSL < $optLtp) {
+                        logMsg("[{$now}] 🔒 [NO-LOSS LOCK] {$activePos['symbol']} jumped +" . round($gainPct, 1) . "% (₹{$optLtp}) -> SL locked above Buy Price: ₹{$activePos['sl']} ➔ ₹{$noLossSL}\n", $logFile);
+                        if ($activePos['sl_order_id']) {
+                            $api->modifyOrder($activePos['sl_order_id'], $activePos['symbol'], $activePos['qty'], $noLossSL);
+                        }
+                        $activePos['sl'] = $noLossSL;
+                        $activePos['cost_locked'] = true;
                     }
-                    $activePos['sl'] = $newSL;
+                } elseif ($activePos['cost_locked']) {
+                    $trailGap = max(0.30, $activePos['highest_ltp'] * 0.18);
+                    $newSL = roundToTick($activePos['highest_ltp'] - $trailGap);
+                    if ($newSL >= ($activePos['sl'] + 0.25) && $newSL < $optLtp) {
+                        logMsg("[{$now}] 📈 [FAST TSL] {$activePos['symbol']} jumped to ₹{$optLtp} -> SL shifted: ₹{$activePos['sl']} ➔ ₹{$newSL}\n", $logFile);
+                        if ($activePos['sl_order_id']) {
+                            $api->modifyOrder($activePos['sl_order_id'], $activePos['symbol'], $activePos['qty'], $newSL);
+                        }
+                        $activePos['sl'] = $newSL;
+                    }
                 }
             }
-
             if ($exitReason) {
-                $entryPrice = is_numeric($activePos['entry']) ? (float) $activePos['entry'] : 0.0;
-                $quantity = is_numeric($activePos['qty']) ? (int) $activePos['qty'] : 0;
-                $pnl = round(((float) $exitPrice - $entryPrice) * $quantity, 2);
+                $pnl = round(($exitPrice - $activePos['entry']) * $activePos['qty'], 2);
                 $netPnl += $pnl;
                 if ($pnl >= 0) $winsCount++;
                 else $lossCount++;
                 $pnlBadge = ($pnl >= 0) ? "🟢 PROFIT: +₹{$pnl}" : "🔴 LOSS: ₹{$pnl}";
-
                 logMsg("\n-----------------------------------------------------------------\n", $logFile);
                 logMsg("🏁 TRADE #{$tradesCount} CLOSED | {$pnlBadge}\n", $logFile);
                 logMsg("   Time         : {$now}\n", $logFile);
@@ -220,8 +226,8 @@ while (true) {
                 $activePos = null;
             }
         }
-        sleep(1); // Active trade mein har 1 second mein super-fast tracking
+        sleep(1);
     } else {
-        sleep(2); // Normal candle tracking mein har 2 second
+        sleep(2);
     }
 }

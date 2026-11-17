@@ -40,3 +40,26 @@ Call Stack:
  3890.3897     745752   2. KotakNeoAPI->getBatchLTP($tokens = [0 => '5900', 1 => '3045']) C:\wamp64\www\kotak\bot.php:147
  3890.3898     747504   3. KotakNeoAPI->request($method = 'GET', $url = 'https://e21.kotaksecurities.com/script-details/1.0/quotes/neosymbol/nse_cm%7C5900%2Cnse_cm%7C3045/ltp', $headers = [0 => 'Authorization: c60ffffb-077c-4651-8e4b-97cb3eb079ea', 1 => 'Auth: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiJiOTBkNWRjNS01YTRlLTQ0MzktYThmNy1hYmYzZjA0ZTk4Y2YiLCJpc3MiOiJsb2dpbi1zZXJ2aWNlIiwic3ViIjoiMzc3OTdlYTgtMzUxMC00ODE0LWFlNjktMTFlMWIwOGJmYzc0IiwidWNjIjoiWUlRVzIiLCJuYXAiOiIiLCJ5Y2UiOiJlWVxcNiQnNDUtcFx1MDAwNlxiXGZ3XHUwMDAwXHUwMDEwYiIsImNhdGVnb3Jpc2F0aW9uIjoiIiwic2NvcGUiOlsiVHJhZGUiXSwiZXhwIjoxNzk0OTQwMjAwLCJpYXQiOjE3OTQ4OTA4MzQsImZldGNoY2FjaGluZ3J1bGUiOjB9.HQneOOmoP3E_VikY5POF0BGm1T2KLEmTrEAdZZ3ohhy868Bl0qjZBirxDu0wzis5kcjSgMaOte00i6AdGNxtPWbbL1BnH8fXPWOz9qhA'..., 2 => 'Sid: 8937d75e-6d2c-4731-8d21-71a2e3c5ed16', 3 => 'neo-fin-key: neotradeapi', 4 => 'Content-Type: application/json'], $body = ???) C:\wamp64\www\kotak\KotakNeoAPI.php:560
 
+===== Bot Started at 17-11-2026 11:56:59.76 ===== 
+=========================================================
+  KOTAK NEO ALGO BOT | MODE: PAPER TRADING (VIRTUAL)
+  Date: 17-Nov-2026 | Start Time: 11:57:00
+=========================================================
+
+[11:57:00] ✅ Login Successful! Server: https://e21.kotaksecurities.com
+
+[11:57:00] 🔍 Scanning Top Liquid Gainers...
+Scanning liquid Nifty stocks via Kotak Neo Official Quotes API...
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+ -> Auto-Selected Top Gainer: AXISBANK-EQ | LTP: ₹1368.6 | Gain: +1.95%
+ -> Auto-Selected Top Gainer: SBIN-EQ | LTP: ₹1110.9 | Gain: +1.87%
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+[11:57:00] 📋 Watchlist Ready: AXISBANK-EQ, SBIN-EQ
+[11:57:00] ⚠️ Late Start Detected! Fetching 09:15-09:30 AM First Candle...
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+   -> AXISBANK-EQ: 09:15 High = ₹1369.2 | Low = ₹1345.4
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+   -> SBIN-EQ: 09:15 High = ₹1114 | Low = ₹1091.95
+
+
+[15:15:00] 🔔 Market Closing (15:15). Checking open positions...
