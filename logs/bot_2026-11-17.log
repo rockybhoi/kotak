@@ -1,0 +1,42 @@
+===== Bot Started at 17-11-2026 10:17:14.39 ===== 
+=========================================================
+  KOTAK NEO ALGO BOT | MODE: PAPER TRADING (VIRTUAL)
+  Date: 17-Nov-2026 | Start Time: 10:17:14
+=========================================================
+
+[10:17:15] ✅ Login Successful! Server: https://e21.kotaksecurities.com
+
+[10:17:15] 🔍 Scanning Top Liquid Gainers...
+Scanning liquid Nifty stocks via Kotak Neo Official Quotes API...
+Fetching Scrip Master CSV link from Kotak API...
+Auto-downloading CSV into folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+✅ CSV Successfully Saved!
+ -> Auto-Selected Top Gainer: SBIN-EQ | LTP: ₹1113.95 | Gain: +2.15%
+ -> Auto-Selected Top Gainer: AXISBANK-EQ | LTP: ₹1363.1 | Gain: +1.54%
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+[10:17:15] 📋 Watchlist Ready: AXISBANK-EQ, SBIN-EQ
+[10:17:15] ⚠️ Late Start Detected! Fetching 09:15-09:30 AM First Candle...
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+   -> AXISBANK-EQ: 09:15 High = ₹1363.4 | Low = ₹1345.4
+✅ Using today's saved CSV from folder: C:\wamp64\www\kotak/csv_files/nse_cm_2026-11-17.csv
+   -> SBIN-EQ: 09:15 High = ₹1114 | Low = ₹1091.95
+
+
+=========================================================
+[10:17:15] 🚀 BREAKOUT TRIGGERED: AXISBANK-EQ @ ₹1363.7
+   Range High: ₹1363.4 | Qty: 1 | Capital Used: ₹1363.7
+[PAPER TRADE] B 1 AXISBANK-EQ (MKT) | Pr: 0, Trig: 0 -> ID: PAPER_194061
+[PAPER TRADE] S 1 AXISBANK-EQ (SL-M) | Pr: 0, Trig: 1345.4 -> ID: PAPER_317718
+[10:17:15] ✅ POSITION OPEN: Entry = ₹1363.7 | Initial SL = ₹1345.4 | Max Target = ₹1409.45
+=========================================================
+
+
+Fatal error: Uncaught Exception: cURL Error: Connection time-out in C:\wamp64\www\kotak\KotakNeoAPI.php on line 387
+
+Exception: cURL Error: Connection time-out in C:\wamp64\www\kotak\KotakNeoAPI.php on line 387
+
+Call Stack:
+    0.0039     608872   1. {main}() C:\wamp64\www\kotak\bot.php:0
+ 3890.3897     745752   2. KotakNeoAPI->getBatchLTP($tokens = [0 => '5900', 1 => '3045']) C:\wamp64\www\kotak\bot.php:147
+ 3890.3898     747504   3. KotakNeoAPI->request($method = 'GET', $url = 'https://e21.kotaksecurities.com/script-details/1.0/quotes/neosymbol/nse_cm%7C5900%2Cnse_cm%7C3045/ltp', $headers = [0 => 'Authorization: c60ffffb-077c-4651-8e4b-97cb3eb079ea', 1 => 'Auth: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiJiOTBkNWRjNS01YTRlLTQ0MzktYThmNy1hYmYzZjA0ZTk4Y2YiLCJpc3MiOiJsb2dpbi1zZXJ2aWNlIiwic3ViIjoiMzc3OTdlYTgtMzUxMC00ODE0LWFlNjktMTFlMWIwOGJmYzc0IiwidWNjIjoiWUlRVzIiLCJuYXAiOiIiLCJ5Y2UiOiJlWVxcNiQnNDUtcFx1MDAwNlxiXGZ3XHUwMDAwXHUwMDEwYiIsImNhdGVnb3Jpc2F0aW9uIjoiIiwic2NvcGUiOlsiVHJhZGUiXSwiZXhwIjoxNzk0OTQwMjAwLCJpYXQiOjE3OTQ4OTA4MzQsImZldGNoY2FjaGluZ3J1bGUiOjB9.HQneOOmoP3E_VikY5POF0BGm1T2KLEmTrEAdZZ3ohhy868Bl0qjZBirxDu0wzis5kcjSgMaOte00i6AdGNxtPWbbL1BnH8fXPWOz9qhA'..., 2 => 'Sid: 8937d75e-6d2c-4731-8d21-71a2e3c5ed16', 3 => 'neo-fin-key: neotradeapi', 4 => 'Content-Type: application/json'], $body = ???) C:\wamp64\www\kotak\KotakNeoAPI.php:560
+
