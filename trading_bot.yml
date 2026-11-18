@@ -1,0 +1,51 @@
+name: Kotak Neo Algo Bots (09:05 AM to 03:30 PM IST)
+
+on:
+  schedule:
+    # Session 1: Mon-Fri 03:35 UTC = 09:05 AM IST (Runs till 12:15 PM IST)
+    - cron: '35 3 * * 1-5'
+    # Session 2: Mon-Fri 06:45 UTC = 12:15 PM IST (Runs till 03:30 PM IST)
+    - cron: '45 6 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  run-trading-bots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 205 # Har session ~3.25 ghante chalega (360-min limit ke andar)
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP 8.2
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, mbstring, json
+
+      - name: Create Folders
+        run: mkdir -p logs csv_files
+
+      - name: Run Bots Until 03:30 PM IST
+        env:
+          TZ: Asia/Kolkata
+          KOTAK_ACCESS_TOKEN: ${{ secrets.KOTAK_ACCESS_TOKEN }}
+          KOTAK_MOBILE: ${{ secrets.KOTAK_MOBILE }}
+          KOTAK_UCC: ${{ secrets.KOTAK_UCC }}
+          KOTAK_MPIN: ${{ secrets.KOTAK_MPIN }}
+          KOTAK_TOTP_SECRET: ${{ secrets.KOTAK_TOTP_SECRET }}
+        run: |
+          TODAY=$(date +%F)
+          php bot.php >> logs/equity_$TODAY.log 2>&1 &
+          php options_bot.php >> logs/nifty_opt_$TODAY.log 2>&1 &
+          php stock_options_bot.php >> logs/stock_opt_$TODAY.log 2>&1 &
+          php hero_zero_bot.php >> logs/herozero_$TODAY.log 2>&1 &
+          wait
+
+      - name: Upload Logs & Daily P&L Ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trading-logs-${{ github.run_number }}
+          path: logs/
+          retention-days: 15
