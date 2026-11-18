@@ -1,0 +1,26 @@
+=========================================================
+  KOTAK NEO ALGO BOT | MODE: PAPER TRADING (VIRTUAL)
+  Date: 18-Nov-2026 | Start Time: 10:17:14
+=========================================================
+
+[10:17:16] ✅ Login Successful! Server: https://e21.kotaksecurities.com
+
+[10:17:16] 🔍 Scanning Top Liquid Gainers...
+Scanning liquid Nifty stocks via Kotak Neo Official Quotes API...
+Fetching Scrip Master CSV link from Kotak API...
+Auto-downloading CSV into folder: /home/runner/work/kotak/kotak/csv_files/nse_cm_2026-11-18.csv
+✅ CSV Successfully Saved!
+Market is flat (< 1% gain). Picking top liquid stocks under ₹1400...
+ -> Fallback Selected: SBIN-EQ | LTP: ₹1110.25
+ -> Fallback Selected: BEL-EQ | LTP: ₹396.1
+ -> Fallback Selected: BPCL-EQ | LTP: ₹304.7
+✅ Using today's saved CSV from folder: /home/runner/work/kotak/kotak/csv_files/nse_cm_2026-11-18.csv
+[10:17:16] 📋 Watchlist Ready: SBIN-EQ, BEL-EQ, BPCL-EQ
+[10:17:16] ⚠️ Late Start Detected! Fetching 09:15-09:30 AM First Candle...
+✅ Using today's saved CSV from folder: /home/runner/work/kotak/kotak/csv_files/nse_cm_2026-11-18.csv
+   -> SBIN-EQ: 09:15 High = ₹1118.95 | Low = ₹1105.7
+✅ Using today's saved CSV from folder: /home/runner/work/kotak/kotak/csv_files/nse_cm_2026-11-18.csv
+   -> BEL-EQ: 09:15 High = ₹398.25 | Low = ₹393.75
+✅ Using today's saved CSV from folder: /home/runner/work/kotak/kotak/csv_files/nse_cm_2026-11-18.csv
+   -> BPCL-EQ: 09:15 High = ₹305.75 | Low = ₹302.7
+
