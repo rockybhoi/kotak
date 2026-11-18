@@ -2,16 +2,19 @@ name: Kotak Neo Algo Bots (09:05 AM to 03:30 PM IST)
 
 on:
   schedule:
-    # Session 1: Mon-Fri 03:35 UTC = 09:05 AM IST (Runs till 12:15 PM IST)
+    # Session 1: Mon-Fri 03:35 UTC = 09:05 AM IST (Runs till 12:13 PM IST)
     - cron: '35 3 * * 1-5'
     # Session 2: Mon-Fri 06:45 UTC = 12:15 PM IST (Runs till 03:30 PM IST)
     - cron: '45 6 * * 1-5'
   workflow_dispatch:
 
+permissions:
+  contents: write # Repo me logs aur P&L JSON auto-commit karne ke liye zaroori
+
 jobs:
   run-trading-bots:
     runs-on: ubuntu-latest
-    timeout-minutes: 205 # Har session ~3.25 ghante chalega (360-min limit ke andar)
+    timeout-minutes: 205
 
     steps:
       - name: Checkout Repository
@@ -42,10 +45,18 @@ jobs:
           php hero_zero_bot.php >> logs/herozero_$TODAY.log 2>&1 &
           wait
 
-      - name: Upload Logs & Daily P&L Ledger
+      - name: Auto-Commit Logs & Daily P&L JSON to Repo
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: trading-logs-${{ github.run_number }}
-          path: logs/
-          retention-days: 15
+        env:
+          TZ: Asia/Kolkata
+        run: |
+          git config user.name "Kotak Algo Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -f logs/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update trading logs & P&L ($(date '+%d-%b-%Y %H:%M IST')) [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "${{ github.ref_name }}"
+          else
+            echo "No new log changes to commit."
+          fi
