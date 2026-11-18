@@ -1,26 +1,34 @@
 <?php
-// KotakNeoAPI.php
+// KotakNeoAPI.php - Multi-Segment (EQ, Index Options, Stock Options, Hero-Zero) Wrapper
+
+if (!function_exists('roundToTick')) {
+    function roundToTick($price, $tick = 0.05)
+    {
+        return round(round($price / $tick) * $tick, 2);
+    }
+}
 
 class KotakNeoAPI
 {
     private $config;
-    // private $loginBaseUrl    = 'https://mis.kotaksecurities.com/login/1.0/tradeApiLogin';
-
     private $loginBaseUrl    = 'https://mis.kotaksecurities.com/login/1.0/tradeApiLogin';
     private $validateBaseUrl = 'https://mis.kotaksecurities.com/login/1.0/tradeApiValidate';
 
-
     public $tradingToken = '';
-    public $tradingSid = '';
-    public $baseUrl = '';
+    public $tradingSid   = '';
+    public $baseUrl      = '';
+
+    private $niftyProxyToken   = null;
+    private $niftyProxySegment = 'nse_cm';
+    private $activeIndexToken  = null;
 
     public function __construct($config)
     {
         $this->config = $config;
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) {
-            mkdir($folder, 0777, true);
-        }
+        $csvDir = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
+        $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
+        if (!is_dir($csvDir)) mkdir($csvDir, 0777, true);
+        if (!is_dir($logDir)) mkdir($logDir, 0777, true);
     }
 
     // 1. Dynamic TOTP Generator
@@ -40,8 +48,6 @@ class KotakNeoAPI
         }
         $time = pack('N*', 0) . pack('N*', floor(time() / 30));
         $hash = hash_hmac('sha1', $time, $key, true);
-
-        // FIX: Last byte ($hash[19]) ka offset lena zaroori hai
         $offset = ord($hash[19]) & 0xf;
 
         $otp = (
@@ -95,70 +101,147 @@ class KotakNeoAPI
         return true;
     }
 
-    // 3. Scrip Master CSV Auto-Download & Token Parser
-    // 3. Auto-Download CSV & Save inside 'csv_files' folder
-    public function getWatchlistTokens(array $symbols)
+    // 3. Shared Daily P&L Ledger + Realistic Indian Charges Calculator
+    public function recordTradePnL($botName, $symbol, $segment, $qty, $entry, $exit)
+    {
+        $grossPnl = round(($exit - $entry) * $qty, 2);
+        $turnover = ($entry + $exit) * $qty;
+
+        if ($segment === 'nse_cm') {
+            // Equity Intraday: ₹0 brokerage (Kotak Trade Free) + STT 0.025% sell + Txn/SEBI/Stamp/GST
+            $brokerage = 0.0;
+            $stt       = ($exit * $qty) * 0.00025;
+            $other     = $turnover * 0.00012;
+            $charges   = round($brokerage + $stt + $other, 2);
+        } else {
+            // F&O Options: ₹20/order (₹40 round-trip) + STT 0.1% sell + Txn + 18% GST + Stamp
+            $brokerage = 40.0;
+            $stt       = ($exit * $qty) * 0.001;
+            $txn       = $turnover * 0.00035;
+            $gst       = ($brokerage + $txn) * 0.18;
+            $stamp     = ($entry * $qty) * 0.00003;
+            $charges   = round($brokerage + $stt + $txn + $gst + $stamp, 2);
+        }
+
+        $netPnl = round($grossPnl - $charges, 2);
+
+        $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
+        $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+        $fp = fopen($ledgerFile, 'c+');
+        if ($fp && flock($fp, LOCK_EX)) {
+            $raw = stream_get_contents($fp);
+            $data = $raw ? json_decode($raw, true) : ['net_pnl' => 0.0, 'gross_pnl' => 0.0, 'charges' => 0.0, 'trades' => []];
+            $data['gross_pnl'] = round(($data['gross_pnl'] ?? 0) + $grossPnl, 2);
+            $data['charges']   = round(($data['charges'] ?? 0) + $charges, 2);
+            $data['net_pnl']   = round(($data['net_pnl'] ?? 0) + $netPnl, 2);
+            $data['trades'][]  = [
+                'time'    => date('H:i:s'),
+                'bot'     => $botName,
+                'symbol'  => $symbol,
+                'segment' => $segment,
+                'qty'     => $qty,
+                'entry'   => $entry,
+                'exit'    => $exit,
+                'gross'   => $grossPnl,
+                'charges' => $charges,
+                'net'     => $netPnl
+            ];
+            ftruncate($fp, 0);
+            rewind($fp);
+            fwrite($fp, json_encode($data, JSON_PRETTY_PRINT));
+            fflush($fp);
+            flock($fp, LOCK_UN);
+            fclose($fp);
+        }
+
+        return ['gross' => $grossPnl, 'charges' => $charges, 'net' => $netPnl];
+    }
+
+    public function isDailyLossLimitHit()
+    {
+        $maxLoss = (float)($this->config['max_daily_loss'] ?? 1500);
+        $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
+        $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+        if (!file_exists($ledgerFile)) return false;
+
+        $data = json_decode(file_get_contents($ledgerFile), true);
+        $netPnl = (float)($data['net_pnl'] ?? 0);
+        return ($netPnl <= -$maxLoss);
+    }
+
+    // 4. Master CSV Downloader (nse_cm, nse_fo, bse_fo)
+    public function downloadMasterCsv($segName)
     {
         $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) {
-            mkdir($folder, 0777, true);
+        if (!is_dir($folder)) mkdir($folder, 0777, true);
+        $csvFile = "{$folder}/{$segName}_" . date('Y-m-d') . ".csv";
+
+        foreach (glob("{$folder}/{$segName}_*.csv") as $oldFile) {
+            if ($oldFile !== $csvFile) @unlink($oldFile);
         }
 
-        $todayFile = $folder . '/nse_cm_' . date('Y-m-d') . '.csv';
+        if (file_exists($csvFile) && filesize($csvFile) > 10000) return $csvFile;
 
-        // Purani CSV files delete karein taaki sirf aaj ki file rahe
-        foreach (glob($folder . '/nse_cm_*.csv') as $oldFile) {
-            if ($oldFile !== $todayFile) {
-                @unlink($oldFile);
-            }
-        }
+        $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
+        $headers = [
+            'Authorization: ' . $this->config['access_token'],
+            'neo-fin-key: neotradeapi'
+        ];
+        $res = $this->request('GET', $url, $headers);
+        $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
 
-        // Agar aaj ki CSV file folder mein nahi hai, toh auto-download karein
-        if (!file_exists($todayFile) || filesize($todayFile) < 1000) {
-            echo "Fetching Scrip Master CSV link from Kotak API...\n";
-            $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
-            $headers = [
-                'Authorization: ' . $this->config['access_token'],
-                'Content-Type: application/json'
-            ];
-            $res = $this->request('GET', $url, $headers);
-
-            $csvUrl = null;
-            if (isset($res['data']['filesPaths'])) {
-                foreach ($res['data']['filesPaths'] as $path) {
-                    if (strpos($path, 'nse_cm') !== false) {
-                        $csvUrl = $path;
-                        break;
-                    }
+        foreach ($paths as $p) {
+            if (stripos($p, $segName) !== false) {
+                $this->downloadFileViaCurl($p, $csvFile);
+                if (file_exists($csvFile) && filesize($csvFile) > 10000) {
+                    return $csvFile;
                 }
             }
-
-            if (!$csvUrl) {
-                throw new Exception("NSE Cash CSV URL nahi mila: " . json_encode($res));
-            }
-
-            echo "Auto-downloading CSV into folder: {$todayFile}\n";
-            $this->downloadFileViaCurl($csvUrl, $todayFile);
-            echo "✅ CSV Successfully Saved!\n";
-        } else {
-            echo "✅ Using today's saved CSV from folder: {$todayFile}\n";
         }
+        return null;
+    }
 
-        // CSV Parse karke watchlist symbols ke tokens (pSymbol) nikalna
+    private function downloadFileViaCurl($fileUrl, $savePath)
+    {
+        $fp = fopen($savePath, 'w+');
+        if ($fp === false) throw new Exception("Cannot create file: {$savePath}");
+
+        $ch = curl_init($fileUrl);
+        curl_setopt($ch, CURLOPT_FILE, $fp);
+        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
+        curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
+        curl_exec($ch);
+        if (curl_errno($ch)) {
+            $err = curl_error($ch);
+            curl_close($ch);
+            fclose($fp);
+            @unlink($savePath);
+            throw new Exception("CSV Download cURL Error: " . $err);
+        }
+        curl_close($ch);
+        fclose($fp);
+    }
+
+    // 5. Watchlist Token Resolver (nse_cm)
+    public function getWatchlistTokens(array $symbols)
+    {
+        $todayFile = $this->downloadMasterCsv('nse_cm');
+        if (!$todayFile) throw new Exception("NSE Cash CSV download failed.");
+
         $tokens = [];
         $targetSet = array_flip($symbols);
 
         if (($handle = fopen($todayFile, "r")) !== false) {
-            $header = fgetcsv($handle);
-            $cleanHeader = array_map('trim', $header);
+            $cleanHeader = array_map('trim', fgetcsv($handle));
             $symbolIdx = array_search('pSymbol', $cleanHeader);
             $trdSymIdx = array_search('pTrdSymbol', $cleanHeader);
-
             if ($symbolIdx === false || $trdSymIdx === false) {
                 $symbolIdx = 0;
                 $trdSymIdx = 2;
             }
-
             while (($row = fgetcsv($handle)) !== false) {
                 if (!isset($row[$trdSymIdx], $row[$symbolIdx])) continue;
                 $trdSym = trim($row[$trdSymIdx]);
@@ -168,45 +251,13 @@ class KotakNeoAPI
             }
             fclose($handle);
         }
-
         return $tokens;
     }
 
-    // Helper: cURL se direct folder mein file download karne ke liye (WAMP64 SSL Safe)
-    private function downloadFileViaCurl($fileUrl, $savePath)
+    // 6. Universal LTP Fetch (Any Segment)
+    public function getSegmentLTP($segment, $token)
     {
-        $fp = fopen($savePath, 'w+');
-        if ($fp === false) {
-            throw new Exception("File create nahi ho pa rahi: {$savePath}");
-        }
-
-        $ch = curl_init($fileUrl);
-        curl_setopt($ch, CURLOPT_FILE, $fp);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
-
-        curl_exec($ch);
-        if (curl_errno($ch)) {
-            $err = curl_error($ch);
-            curl_close($ch);
-            fclose($fp);
-            @unlink($savePath);
-            throw new Exception("CSV Download cURL Error: " . $err);
-        }
-
-        curl_close($ch);
-        fclose($fp);
-    }
-
-
-    // 4. Live LTP Fetch karna
-    // 4. FIXED Live LTP Fetch (Handles Array & Object JSON formats)
-    public function getLTP($pSymbol)
-    {
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/nse_cm|{$pSymbol}/ltp";
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("{$segment}|{$token}") . "/ltp";
         $headers = [
             'Authorization: ' . $this->config['access_token'],
             'Auth: ' . $this->tradingToken,
@@ -215,32 +266,71 @@ class KotakNeoAPI
             'Content-Type: application/json'
         ];
         $res = $this->request('GET', $url, $headers);
-
-        // Case 1: Response array ke andar ho -> [{"ltp": "350.25"}]
-        if (isset($res[0]['ltp'])) {
-            return (float)$res[0]['ltp'];
-        }
-        // Case 2: Response 'data' key ke andar ho -> {"data": [{"ltp": "350.25"}]}
-        if (isset($res['data'][0]['ltp'])) {
-            return (float)$res['data'][0]['ltp'];
-        }
-        // Case 3: Direct root par ho -> {"ltp": "350.25"}
-        if (isset($res['ltp'])) {
-            return (float)$res['ltp'];
-        }
-
-        // Agar structure alag ho toh debug ke liye print karein
-        echo "Raw LTP Response: " . json_encode($res) . "\n";
+        if (isset($res[0]['ltp'])) return (float)$res[0]['ltp'];
+        if (isset($res['data'][0]['ltp'])) return (float)$res['data'][0]['ltp'];
+        if (isset($res['ltp'])) return (float)$res['ltp'];
         return null;
     }
 
-
-    // 5. Order Place karna
-    public function placeOrder($tradingSymbol, $qty, $transactionType, $orderType = 'MKT', $price = '0', $triggerPrice = '0')
+    public function getLTP($pSymbol)
     {
+        return $this->getSegmentLTP('nse_cm', $pSymbol);
+    }
+
+    public function getOptionLTP($token)
+    {
+        return $this->getSegmentLTP('nse_fo', $token);
+    }
+
+    public function getUniversalOptionLTP($segment, $token)
+    {
+        return $this->getSegmentLTP($segment, $token);
+    }
+
+    // 7. Batch LTP Fetch (Multi-Segment Support)
+    public function getBatchLTP(array $tokens, $segment = 'nse_cm')
+    {
+        if (empty($tokens)) return [];
+
+        $ltpMap = [];
+        // Chunk by 30 to avoid URL length overflow
+        foreach (array_chunk($tokens, 30) as $chunk) {
+            $parts = [];
+            foreach ($chunk as $tok) {
+                $parts[] = "{$segment}|{$tok}";
+            }
+            $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $parts)) . "/ltp";
+            $headers = [
+                'Authorization: ' . $this->config['access_token'],
+                'Auth: ' . $this->tradingToken,
+                'Sid: ' . $this->tradingSid,
+                'neo-fin-key: neotradeapi',
+                'Content-Type: application/json'
+            ];
+
+            $res = $this->request('GET', $url, $headers);
+            $items = isset($res['data']) ? $res['data'] : (is_array($res) ? $res : []);
+
+            foreach ($items as $item) {
+                if (!is_array($item)) continue;
+                $tok = $item['exchange_token'] ?? ($item['instrument_token'] ?? null);
+                $ltp = $item['ltp'] ?? null;
+                if ($tok !== null && $ltp !== null) {
+                    $ltpMap[(string)$tok] = (float)$ltp;
+                }
+            }
+        }
+        return $ltpMap;
+    }
+
+    // 8. FIXED Multi-Segment Order Placement ('nse_cm', 'nse_fo', 'bse_fo')
+    public function placeOrder($tradingSymbol, $qty, $transactionType, $orderType = 'MKT', $price = '0', $triggerPrice = '0', $segment = 'nse_cm')
+    {
+        $product = ($segment === 'nse_cm') ? 'MIS' : ($this->config['fo_product'] ?? 'MIS');
+
         if ($this->config['paper_trade']) {
             $fakeId = 'PAPER_' . rand(100000, 999999);
-            echo "[PAPER TRADE] {$transactionType} {$qty} {$tradingSymbol} ({$orderType}) | Pr: {$price}, Trig: {$triggerPrice} -> ID: {$fakeId}\n";
+            echo "[PAPER {$segment}] {$transactionType} {$qty} {$tradingSymbol} ({$orderType}/{$product}) | Pr: {$price}, Trig: {$triggerPrice} -> ID: {$fakeId}\n";
             return ['stat' => 'Ok', 'nOrdNo' => $fakeId];
         }
 
@@ -255,9 +345,9 @@ class KotakNeoAPI
         $jData = json_encode([
             'am' => 'NO',
             'dq' => '0',
-            'es' => 'nse_cm',
+            'es' => $segment,
             'mp' => '0',
-            'pc' => 'MIS',
+            'pc' => $product,
             'pf' => 'N',
             'pr' => (string)$price,
             'pt' => $orderType,
@@ -271,11 +361,10 @@ class KotakNeoAPI
         return $this->request('POST', $url, $headers, 'jData=' . urlencode($jData));
     }
 
-    // 6. Order Book Fetch karna aur kisi specific Order ID ka status check karna
+    // 9. Order Status Check
     public function getOrderStatus($orderId)
     {
         if ($this->config['paper_trade']) {
-            // Paper trade mein assume karte hain ki MKT order 'complete' aur SL order 'trigger pending' hai
             return 'trigger pending';
         }
 
@@ -291,7 +380,6 @@ class KotakNeoAPI
         if (isset($res['data']) && is_array($res['data'])) {
             foreach ($res['data'] as $order) {
                 if (isset($order['nOrdNo']) && $order['nOrdNo'] == $orderId) {
-                    // Status lowercase mein return karein (e.g. 'complete', 'rejected', 'trigger pending', 'open')
                     return strtolower(trim($order['ordSt']));
                 }
             }
@@ -299,11 +387,11 @@ class KotakNeoAPI
         return null;
     }
 
-    // 7. Pending Order Cancel karna (Target hit hone par SL cancel karne ke liye)
+    // 10. Cancel Pending Order
     public function cancelOrder($orderId)
     {
         if ($this->config['paper_trade']) {
-            echo "[PAPER TRADE] Cancelled Pending Order ID: {$orderId}\n";
+            echo "[PAPER] Cancelled Pending Order ID: {$orderId}\n";
             return ['stat' => 'Ok'];
         }
 
@@ -315,18 +403,17 @@ class KotakNeoAPI
             'Content-Type: application/x-www-form-urlencoded'
         ];
 
-        $jData = json_encode([
-            'on' => (string)$orderId,
-            'am' => 'NO'
-        ]);
-
+        $jData = json_encode(['on' => (string)$orderId, 'am' => 'NO']);
         return $this->request('POST', $url, $headers, 'jData=' . urlencode($jData));
     }
-    // 8. Existing SL-M Order ko Modify karke Trail karna
-    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M')
+
+    // 11. FIXED Multi-Segment Modify SL Order
+    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M', $segment = 'nse_cm')
     {
+        $product = ($segment === 'nse_cm') ? 'MIS' : ($this->config['fo_product'] ?? 'MIS');
+
         if ($this->config['paper_trade']) {
-            echo "[PAPER TRADE] Modified SL Order ID {$orderId} -> New Trigger SL: {$newTriggerPrice}\n";
+            echo "[PAPER {$segment}] Modified SL Order {$orderId} -> New SL: ₹{$newTriggerPrice}\n";
             return ['stat' => 'Ok', 'nOrdNo' => $orderId];
         }
 
@@ -339,41 +426,38 @@ class KotakNeoAPI
         ];
 
         $jData = json_encode([
-            'tk' => '',                // Optional token
+            'tk' => '',
             'mp' => '0',
-            'pc' => 'MIS',
+            'pc' => $product,
             'dd' => 'NA',
             'dq' => '0',
             'vd' => 'DAY',
             'ts' => $tradingSymbol,
-            'tt' => 'S',               // Buy position ka SL Sell hota hai
-            'pr' => '0',               // SL-M ke liye price 0
+            'tt' => 'S',
+            'pr' => '0',
             'tp' => (string)$newTriggerPrice,
             'qt' => (string)$qty,
-            'no' => (string)$orderId,  // Purana SL Order ID
-            'es' => 'nse_cm',
+            'no' => (string)$orderId,
+            'es' => $segment,
             'pt' => $orderType
         ]);
 
         return $this->request('POST', $url, $headers, 'jData=' . urlencode($jData));
     }
 
-    private function request($method, $url, $headers, $body = null)
+    // 12. HTTP Request Handler with Rate-Limit (429) Retry Protection
+    private function request($method, $url, $headers, $body = null, $retry = 1)
     {
         $ch = curl_init();
-        // echo "Calling URL: [{$url}]\n";
-
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-
-        // WAMP64 OpenSSL & IPv4 Fix
         curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
         curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 15);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
 
         if ($method === 'POST') {
             curl_setopt($ch, CURLOPT_POST, true);
@@ -388,19 +472,22 @@ class KotakNeoAPI
         }
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
+
+        if ($httpCode === 429 && $retry > 0) {
+            usleep(600000); // 600ms backoff on rate limit
+            return $this->request($method, $url, $headers, $body, $retry - 1);
+        }
+
         $decoded = json_decode($response, true);
         if ($decoded === null) {
-            throw new Exception("HTTP {$httpCode} Raw Response: " . $response);
+            throw new Exception("HTTP {$httpCode} Raw Response: " . substr($response, 0, 300));
         }
         return $decoded;
     }
-    // 9. NSE Live API se Nifty 50 ke Top Gainers Auto-Fetch & Filter karna
-    // 9. Kotak Neo Official Quotes API se Top Gainers Auto-Scan & Select karna (Zero NSE Block!)
-    public function getNifty50TopGainers($maxCapital = 1400, $minGain = 1.0, $maxGain = 3.5, $limit = 3)
-    {
-        echo "Scanning liquid Nifty stocks via Kotak Neo Official Quotes API...\n";
 
-        // Nifty 50 ke high-volume liquid stocks (jo intraday ke liye best hain)
+    // 13. Top Liquid Gainers Scanner (With 5x MIS Buying Power Awareness)
+    public function getNifty50TopGainers($maxBuyingPower = 7500, $minGain = 0.8, $maxGain = 3.5, $limit = 4)
+    {
         $universe = [
             'TATASTEEL-EQ',
             'SBIN-EQ',
@@ -421,17 +508,17 @@ class KotakNeoAPI
             'INFY-EQ',
             'SUNPHARMA-EQ',
             'ADANIPORTS-EQ',
-            'BEL-EQ'
+            'BEL-EQ',
+            'RELIANCE-EQ',
+            'LT-EQ',
+            'M&M-EQ',
+            'BAJFINANCE-EQ',
+            'TECHM-EQ'
         ];
 
-        // Aaj ki Kotak CSV se in sabhi stocks ke tokens nikal lein
         $tokenMap = $this->getWatchlistTokens($universe);
-        if (empty($tokenMap)) {
-            throw new Exception("CSV se universe tokens nahi mile.");
-        }
+        if (empty($tokenMap)) throw new Exception("CSV se universe tokens nahi mile.");
 
-        // Kotak Quotes API se ek hi call (ya batch) mein sabhi ke quotes fetch karein
-        // Format: nse_cm|token1,nse_cm|token2,...
         $queryParts = [];
         $tokenToSymbol = [];
         foreach ($tokenMap as $sym => $tok) {
@@ -439,8 +526,7 @@ class KotakNeoAPI
             $tokenToSymbol[$tok] = $sym;
         }
 
-        $queryString = implode(',', $queryParts);
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode($queryString) . "/all";
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $queryParts)) . "/all";
         $headers = [
             'Authorization: ' . $this->config['access_token'],
             'Auth: ' . $this->tradingToken,
@@ -455,22 +541,21 @@ class KotakNeoAPI
         $candidates = [];
         foreach ($quotes as $q) {
             if (!is_array($q)) continue;
-
-            // Token aur Symbol match karein
             $tok = $q['exchange_token'] ?? ($q['instrument_token'] ?? '');
             $sym = $tokenToSymbol[$tok] ?? ($q['display_symbol'] ?? '');
             if (!$sym) continue;
             if (strpos($sym, '-EQ') === false) $sym .= '-EQ';
 
             $ltp = (float)($q['ltp'] ?? 0);
-            // % Change ya OHLC se gain calculate karein
+            $open = (float)($q['ohlc']['open'] ?? 0);
             $pChange = isset($q['per_change']) ? (float)$q['per_change'] : 0;
             if ($pChange == 0 && isset($q['ohlc']['close']) && (float)$q['ohlc']['close'] > 0) {
                 $prevClose = (float)$q['ohlc']['close'];
                 $pChange = round((($ltp - $prevClose) / $prevClose) * 100, 2);
             }
 
-            if ($ltp > 0 && $ltp <= $maxCapital && $pChange >= $minGain && $pChange <= $maxGain) {
+            // Green intraday candle (LTP > Open) + fits inside 5x MIS buying power
+            if ($ltp > 0 && $ltp <= $maxBuyingPower && $ltp > $open && $pChange >= $minGain && $pChange <= $maxGain) {
                 $candidates[] = [
                     'symbol'  => $sym,
                     'ltp'     => $ltp,
@@ -479,25 +564,22 @@ class KotakNeoAPI
             }
         }
 
-        // Highest % Gainer ke hisaab se sort karein
-        usort($candidates, function ($a, $b) {
-            return $b['pChange'] <=> $a['pChange'];
-        });
-
+        usort($candidates, fn($a, $b) => $b['pChange'] <=> $a['pChange']);
         $selected = array_slice($candidates, 0, $limit);
+
         $symbolsList = [];
         foreach ($selected as $item) {
-            echo " -> Auto-Selected Top Gainer: {$item['symbol']} | LTP: ₹{$item['ltp']} | Gain: +{$item['pChange']}%\n";
+            echo " -> Selected Momentum Gainer: {$item['symbol']} | LTP: ₹{$item['ltp']} | Gain: +{$item['pChange']}%\n";
             $symbolsList[] = $item['symbol'];
         }
 
-        // Fallback: Agar market flat ho aur koi stock 1% se upar na gaya ho, toh top 3 affordable liquid stocks chunein
+        // Fallback if market is flat
         if (empty($symbolsList)) {
-            echo "Market is flat (< {$minGain}% gain). Picking top liquid stocks under ₹{$maxCapital}...\n";
+            $ltps = $this->getBatchLTP(array_values($tokenMap), 'nse_cm');
             foreach ($tokenMap as $sym => $tok) {
-                $ltp = $this->getLTP($tok);
-                if ($ltp > 0 && $ltp <= $maxCapital) {
-                    echo " -> Fallback Selected: {$sym} | LTP: ₹{$ltp}\n";
+                $ltp = $ltps[(string)$tok] ?? 0;
+                if ($ltp > 0 && $ltp <= $maxBuyingPower) {
+                    echo " -> Fallback Liquid Stock: {$sym} | LTP: ₹{$ltp}\n";
                     $symbolsList[] = $sym;
                     if (count($symbolsList) >= $limit) break;
                 }
@@ -506,79 +588,8 @@ class KotakNeoAPI
 
         return $symbolsList;
     }
-    // 10. Late-Start Recovery: Aaj subah 09:15-09:30 AM ki pehli 15-min candle ka High/Low fetch karna
-    // 10. FIXED Late-Start Recovery: Aaj subah 09:15-09:30 AM ki pehli 15-min candle fetch karna
-    public function getFirst15MinCandle($tradingSymbol)
-    {
-        $tokens = $this->getWatchlistTokens([$tradingSymbol]);
-        if (!isset($tokens[$tradingSymbol])) {
-            return null;
-        }
 
-        $token = $tokens[$tradingSymbol];
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("nse_cm|{$token}") . "/all";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-
-        $res = $this->request('GET', $url, $headers);
-        $q = $res[0] ?? ($res['data'][0] ?? $res);
-
-        if (isset($q['ohlc']['high'], $q['ohlc']['low']) && (float)$q['ohlc']['high'] > 0) {
-            return [
-                'high' => round((float)$q['ohlc']['high'], 2),
-                'low'  => round((float)$q['ohlc']['low'], 2)
-            ];
-        }
-
-        return null;
-    }
-    // 4B. Batch LTP Fetch (Ek hi API call mein sabhi stocks ka LTP - Zero Rate Limit!)
-    public function getBatchLTP(array $tokens)
-    {
-        if (empty($tokens)) return [];
-
-        $parts = [];
-        foreach ($tokens as $tok) {
-            $parts[] = "nse_cm|{$tok}";
-        }
-        $queryString = implode(',', $parts);
-
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode($queryString) . "/ltp";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-
-        $res = $this->request('GET', $url, $headers);
-        $items = isset($res['data']) ? $res['data'] : (is_array($res) ? $res : []);
-
-        $ltpMap = [];
-        foreach ($items as $item) {
-            if (!is_array($item)) continue;
-            $tok = $item['exchange_token'] ?? ($item['instrument_token'] ?? null);
-            $ltp = $item['ltp'] ?? null;
-            if ($tok !== null && $ltp !== null) {
-                $ltpMap[(string)$tok] = (float)$ltp;
-            }
-        }
-
-        return $ltpMap;
-    }
-    // 11. Nifty 50 Index ka Live LTP fetch karna
-    // 11. FIXED: Nifty 50 Index ka Live LTP fetch karna (Kotak Index Format)
-    // 11. FIXED: Nifty 50 Index ka Live LTP fetch karna (Official Token: 26000)
-    // 11. 100% Foolproof Nifty 50 Price (Tries Nifty 50 Index first, falls back to NIFTY Current Future)
-    private $niftyProxyToken = null;
-    private $niftyProxySegment = 'nse_cm';
-
+    // 14. Spot-First Nifty 50 Index LTP (Accurate Strike Selection)
     public function getNiftyIndexLTP()
     {
         $headers = [
@@ -589,50 +600,39 @@ class KotakNeoAPI
             'Content-Type: application/json'
         ];
 
-        // Pehli baar mein valid Nifty token/symbol auto-detect karein
         if ($this->niftyProxyToken === null) {
-            // Try 1: Nifty 50 Index string
-            $testUrl = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/nse_cm%7CNifty%2050/ltp";
-            $res = $this->request('GET', $testUrl, $headers);
-            if (isset($res[0]['ltp']) && (float)$res[0]['ltp'] > 0) {
-                $this->niftyProxySegment = 'nse_cm';
-                $this->niftyProxyToken = 'Nifty%2050';
-                return (float)$res[0]['ltp'];
+            foreach (['Nifty%2050', '26000'] as $candidate) {
+                $testUrl = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/nse_cm%7C{$candidate}/ltp";
+                $res = $this->request('GET', $testUrl, $headers);
+                if (isset($res[0]['ltp']) && (float)$res[0]['ltp'] > 0) {
+                    $this->niftyProxySegment = 'nse_cm';
+                    $this->niftyProxyToken = $candidate;
+                    return (float)$res[0]['ltp'];
+                }
             }
 
-            // Try 2: Auto-pick current month NIFTY Future from nse_fo CSV (100% Reliable)
             $futToken = $this->getNiftyCurrentFutureToken();
             if ($futToken) {
                 $this->niftyProxySegment = 'nse_fo';
                 $this->niftyProxyToken = $futToken;
-                echo "[" . date('H:i:s') . "] 📌 Using NIFTY Current Future (Token: {$futToken}) for Candle Tracking.\n";
             }
         }
 
         if ($this->niftyProxyToken !== null) {
-            $sym = ($this->niftyProxySegment === 'nse_cm') ? "nse_cm%7C{$this->niftyProxyToken}" : rawurlencode("nse_fo|{$this->niftyProxyToken}");
+            $sym = ($this->niftyProxySegment === 'nse_cm')
+                ? "nse_cm%7C{$this->niftyProxyToken}"
+                : rawurlencode("nse_fo|{$this->niftyProxyToken}");
             $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/{$sym}/ltp";
             $res = $this->request('GET', $url, $headers);
-            if (isset($res[0]['ltp'])) {
-                return (float)$res[0]['ltp'];
-            }
+            if (isset($res[0]['ltp'])) return (float)$res[0]['ltp'];
         }
-
         return null;
     }
 
-    // Helper: nse_fo CSV se current month NIFTY FUTIDX ka token nikalna
     private function getNiftyCurrentFutureToken()
     {
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) mkdir($folder, 0777, true);
-        $foCsvFile = "{$folder}/nse_fo_" . date('Y-m-d') . ".csv";
-
-        if (!file_exists($foCsvFile) || filesize($foCsvFile) < 10000) {
-            // Trigger CSV download via getNiftyATMOption
-            $this->getNiftyATMOption(24000, 'CE');
-        }
-        if (!file_exists($foCsvFile)) return null;
+        $foCsvFile = $this->downloadMasterCsv('nse_fo');
+        if (!$foCsvFile) return null;
 
         $handle = fopen($foCsvFile, 'r');
         $header = array_map('trim', fgetcsv($handle));
@@ -643,12 +643,11 @@ class KotakNeoAPI
 
         $matches = [];
         $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
-
         while (($row = fgetcsv($handle)) !== false) {
             if (!isset($row[$colName], $row[$colInst])) continue;
             if (trim($row[$colName]) === 'NIFTY' && trim($row[$colInst]) === 'FUTIDX') {
-                $expRaw = isset($row[$colExpiry]) ? (int)$row[$colExpiry] : 0;
-                $expTs = ($expRaw > 1000000000) ? $expRaw : ($expRaw + 315532800);
+                $expRaw = (int)$row[$colExpiry];
+                $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
                 if ($expTs >= $nowTs) {
                     $matches[] = ['token' => trim($row[$colToken]), 'expiry' => $expTs];
                 }
@@ -657,230 +656,20 @@ class KotakNeoAPI
         fclose($handle);
         if (empty($matches)) return null;
         usort($matches, fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-        $first = reset($matches);
-        return $first['token'];
+        return $matches[0]['token'];
     }
 
-
-
-
-    // 12. Nifty 50 ke current price se nearest Weekly Expiry ATM Call (CE) ya Put (PE) ka Token & Lot Size nikalna
-    // 12. FIXED: Nifty 50 Nearest Weekly Expiry ATM Call (CE) ya Put (PE)
-    public function getNiftyATMOption($niftyLtp, $optionType = 'CE')
+    // 15. Budget-Aware Nifty Option Selector (Finds ATM or closest OTM fitting inside ₹8,500 budget)
+    public function getBudgetNiftyOption($niftyLtp, $optionType = 'CE', $maxBudget = 8500)
     {
         $strikeStep = 50;
         $atmStrike = (int)(round($niftyLtp / $strikeStep) * $strikeStep);
+        $foCsvFile = $this->downloadMasterCsv('nse_fo');
+        if (!$foCsvFile) return null;
 
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) mkdir($folder, 0777, true);
-
-        $todayStr = date('Y-m-d');
-        $foCsvFile = "{$folder}/nse_fo_{$todayStr}.csv";
-
-        if (!file_exists($foCsvFile) || filesize($foCsvFile) < 10000) {
-            $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
-            $headers = [
-                'Authorization: ' . $this->config['access_token'],
-                'neo-fin-key: neotradeapi'
-            ];
-            $res = $this->request('GET', $url, $headers);
-            $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
-
-            $foUrl = null;
-            foreach ($paths as $p) {
-                if (stripos($p, 'nse_fo') !== false) {
-                    $foUrl = $p;
-                    break;
-                }
-            }
-            if (!$foUrl) throw new Exception("Kotak API se nse_fo CSV link nahi mila.");
-
-            $ch = curl_init($foUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            $csvContent = curl_exec($ch);
-            curl_close($ch);
-
-            if ($csvContent && strlen($csvContent) > 10000) {
-                file_put_contents($foCsvFile, $csvContent);
-            }
-        }
-
-        $handle = fopen($foCsvFile, 'r');
-        $header = array_map('trim', fgetcsv($handle));
-        $colToken   = array_search('pSymbol', $header);
-        $colTrdSym  = array_search('pTrdSymbol', $header);
-        $colName    = array_search('pSymbolName', $header);
-        $colOptType = array_search('pOptionType', $header);
-        $colStrike  = array_search('dStrikePrice;', $header);
-        $colExpiry  = array_search('lExpiryDate', $header);
-        $colLot     = array_search('lLotSize', $header);
-
-        $matches = [];
-        $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
-
-        while (($row = fgetcsv($handle)) !== false) {
-            if (!isset($row[$colName], $row[$colOptType], $row[$colStrike])) continue;
-            if (trim($row[$colName]) === 'NIFTY' && trim($row[$colOptType]) === $optionType) {
-                $actualStrike = (int)round((float)$row[$colStrike] / 100);
-                if ($actualStrike === $atmStrike) {
-                    $expTs = (int)$row[$colExpiry] + 315532800; // Kotak 1980-epoch to Unix epoch
-                    if ($expTs >= $nowTs) {
-                        $matches[] = [
-                            'token'   => trim($row[$colToken]),
-                            'symbol'  => trim($row[$colTrdSym]),
-                            'strike'  => $atmStrike,
-                            'type'    => $optionType,
-                            'lotSize' => isset($row[$colLot]) ? (int)$row[$colLot] : 65,
-                            'expiry'  => $expTs
-                        ];
-                    }
-                }
-            }
-        }
-        fclose($handle);
-
-        if (empty($matches)) return null;
-        usort($matches, fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-        return reset($matches);
-    }
-
-    // 13. Option Contract ka Live LTP fetch karna (nse_fo segment)
-    // 13. FIXED: Option Contract ka Live LTP fetch karna (nse_fo segment)
-    // 13. FIXED: Option Contract ka Live LTP fetch karna (nse_fo segment)
-    public function getOptionLTP($token)
-    {
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("nse_fo|{$token}") . "/ltp";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-
-        $res = $this->request('GET', $url, $headers);
-        if (isset($res[0]['ltp'])) {
-            return (float)$res[0]['ltp'];
-        }
-        return null;
-    }
-
-
-    // 14. MCX Crude Oil Mini (CRUDEOILM) ka Current Active Contract & Live LTP fetch karna
-    public function getMCXCrudeMini()
-    {
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) mkdir($folder, 0777, true);
-
-        $todayStr = date('Y-m-d');
-        $mcxCsvFile = "{$folder}/mcx_fo_{$todayStr}.csv";
-
-        if (!file_exists($mcxCsvFile) || filesize($mcxCsvFile) < 10000) {
-            $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
-            $headers = [
-                'Authorization: ' . $this->config['access_token'],
-                'neo-fin-key: neotradeapi'
-            ];
-            $res = $this->request('GET', $url, $headers);
-            $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
-
-            $mcxUrl = null;
-            foreach ($paths as $p) {
-                if (stripos($p, 'mcx_fo') !== false) {
-                    $mcxUrl = $p;
-                    break;
-                }
-            }
-
-            if (!$mcxUrl) throw new Exception("Kotak API se mcx_fo CSV link nahi mila.");
-
-            echo "Downloading today's MCX Scrip Master CSV...\n";
-            $ch = curl_init($mcxUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            $csvContent = curl_exec($ch);
-            curl_close($ch);
-
-            if ($csvContent && strlen($csvContent) > 10000) {
-                file_put_contents($mcxCsvFile, $csvContent);
-                echo "✅ MCX CSV Saved!\n";
-            } else {
-                throw new Exception("MCX CSV download fail ho gaya.");
-            }
-        }
-
-        $handle = fopen($mcxCsvFile, 'r');
-        $header = array_map('trim', fgetcsv($handle));
-        $colToken  = array_search('pSymbol', $header);
-        $colTrdSym = array_search('pTrdSymbol', $header);
-        $colName   = array_search('pSymbolName', $header);
-        $colInst   = array_search('pInstType', $header);
-        $colExpiry = array_search('lExpiryDate', $header);
-        $colLot    = array_search('lLotSize', $header);
-
-        $matches = [];
-        $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
-
-        while (($row = fgetcsv($handle)) !== false) {
-            if (!isset($row[$colName], $row[$colInst])) continue;
-            if (trim($row[$colName]) === 'CRUDEOILM' && trim($row[$colInst]) === 'FUTCOM') {
-                $expRaw = isset($row[$colExpiry]) ? (int)$row[$colExpiry] : 0;
-                $expTs = ($expRaw > 1000000000) ? $expRaw : ($expRaw + 315532800);
-                if ($expTs >= $nowTs) {
-                    $matches[] = [
-                        'token'   => trim($row[$colToken]),
-                        'symbol'  => trim($row[$colTrdSym]),
-                        'lotSize' => isset($row[$colLot]) ? (int)$row[$colLot] : 10,
-                        'expiry'  => $expTs
-                    ];
-                }
-            }
-        }
-        fclose($handle);
-
-        if (empty($matches)) return null;
-        usort($matches, fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-        return $matches[0];
-    }
-
-    public function getMCXLTP($token)
-    {
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("mcx_fo|{$token}") . "/ltp";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-        $res = $this->request('GET', $url, $headers);
-
-        if (isset($res[0]['ltp'])) {
-            return (float)$res[0]['ltp'];
-        }
-        return null;
-    }
-    // 15. HERO-ZERO STRIKE FINDER: Expiry day par ₹12 se ₹25 premium wala CE ya PE strike dhundhna
-    // 15. FIXED: HERO-ZERO STRIKE FINDER (₹12 se ₹25 premium wala CE ya PE strike)
-    public function getHeroZeroOption($niftyLtp, $optionType = 'CE', $minPrem = 12, $maxPrem = 25)
-    {
-        $strikeStep = 50;
-        $atmStrike = (int)(round($niftyLtp / $strikeStep) * $strikeStep);
-
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        $foCsvFile = "{$folder}/nse_fo_" . date('Y-m-d') . ".csv";
-
-        if (!file_exists($foCsvFile) || filesize($foCsvFile) < 10000) {
-            $this->getNiftyATMOption($niftyLtp, $optionType);
-        }
-        if (!file_exists($foCsvFile)) return null;
-
-        // ATM se lekar 12 strikes OTM (600 pts) tak scan karein
+        // Scan ATM up to 5 strikes OTM so 1 lot always fits inside ₹8,500 budget
         $candidateStrikes = [];
-        for ($i = 0; $i <= 12; $i++) {
+        for ($i = 0; $i <= 5; $i++) {
             $candidateStrikes[] = ($optionType === 'CE') ? ($atmStrike + ($i * 50)) : ($atmStrike - ($i * 50));
         }
 
@@ -890,26 +679,26 @@ class KotakNeoAPI
         $colTrdSym  = array_search('pTrdSymbol', $header);
         $colName    = array_search('pSymbolName', $header);
         $colOptType = array_search('pOptionType', $header);
-        $colStrike  = array_search('dStrikePrice;', $header);
+        $colStrike  = array_search('dStrikePrice;', $header) !== false ? array_search('dStrikePrice;', $header) : array_search('dStrikePrice', $header);
         $colExpiry  = array_search('lExpiryDate', $header);
         $colLot     = array_search('lLotSize', $header);
 
-        $contractsByStrike = [];
+        $byStrike = [];
         $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
-
         while (($row = fgetcsv($handle)) !== false) {
             if (!isset($row[$colName], $row[$colOptType], $row[$colStrike])) continue;
             if (trim($row[$colName]) === 'NIFTY' && trim($row[$colOptType]) === $optionType) {
                 $actualStrike = (int)round((float)$row[$colStrike] / 100);
                 if (in_array($actualStrike, $candidateStrikes)) {
-                    $expTs = (int)$row[$colExpiry] + 315532800; // Exact Kotak Epoch Offset
+                    $expRaw = (int)$row[$colExpiry];
+                    $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
                     if ($expTs >= $nowTs) {
-                        $contractsByStrike[$actualStrike][] = [
+                        $byStrike[$actualStrike][] = [
                             'token'   => trim($row[$colToken]),
                             'symbol'  => trim($row[$colTrdSym]),
                             'strike'  => $actualStrike,
                             'type'    => $optionType,
-                            'lotSize' => isset($row[$colLot]) ? (int)$row[$colLot] : 65,
+                            'lotSize' => isset($row[$colLot]) ? (int)$row[$colLot] : 75,
                             'expiry'  => $expTs
                         ];
                     }
@@ -918,22 +707,68 @@ class KotakNeoAPI
         }
         fclose($handle);
 
-        $nearestContracts = [];
-        $queryParts = [];
+        $ordered = [];
+        $tokens = [];
         foreach ($candidateStrikes as $st) {
-            $stKey = (int)$st;
-            if (!empty($contractsByStrike[$stKey])) {
-                usort($contractsByStrike[$stKey], fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-                $c = reset($contractsByStrike[$stKey]);
-                $tokKey = (string)$c['token'];
-                $nearestContracts[$tokKey] = $c;
-                $queryParts[] = "nse_fo|" . $tokKey;
+            if (!empty($byStrike[$st])) {
+                usort($byStrike[$st], fn($a, $b) => $a['expiry'] <=> $b['expiry']);
+                $c = $byStrike[$st][0];
+                $ordered[] = $c;
+                $tokens[] = $c['token'];
             }
         }
 
-        if (empty($queryParts)) return null;
+        if (empty($tokens)) return null;
+        $ltps = $this->getBatchLTP($tokens, 'nse_fo');
 
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $queryParts)) . "/ltp";
+        foreach ($ordered as $c) {
+            $ltp = $ltps[(string)$c['token']] ?? 0;
+            $lotCost = $ltp * $c['lotSize'];
+            if ($ltp >= 15 && $lotCost <= $maxBudget) {
+                $c['ltp'] = $ltp;
+                $c['cost'] = round($lotCost, 2);
+                return $c;
+            }
+        }
+        return null;
+    }
+
+    // 16. F&O Stock Options Scanner (Picks Liquid Breakout Stock Option fitting <= ₹6,500)
+    public function getAffordableStockOption($maxBudget = 6500)
+    {
+        $foCsvFile = $this->downloadMasterCsv('nse_fo');
+        if (!$foCsvFile) return null;
+
+        // Top liquid F&O stocks
+        $foStocks = [
+            'TATASTEEL',
+            'SBIN',
+            'NTPC',
+            'ONGC',
+            'POWERGRID',
+            'COALINDIA',
+            'ITC',
+            'WIPRO',
+            'HINDALCO',
+            'JSWSTEEL',
+            'BPCL',
+            'BEL',
+            'INFY',
+            'ICICIBANK'
+        ];
+
+        $eqSymbols = array_map(fn($s) => "{$s}-EQ", $foStocks);
+        $eqTokens = $this->getWatchlistTokens($eqSymbols);
+        if (empty($eqTokens)) return null;
+
+        $queryParts = [];
+        $tokToBase = [];
+        foreach ($eqTokens as $sym => $tok) {
+            $queryParts[] = "nse_cm|{$tok}";
+            $tokToBase[$tok] = str_replace('-EQ', '', $sym);
+        }
+
+        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $queryParts)) . "/all";
         $headers = [
             'Authorization: ' . $this->config['access_token'],
             'Auth: ' . $this->tradingToken,
@@ -942,74 +777,120 @@ class KotakNeoAPI
             'Content-Type: application/json'
         ];
         $res = $this->request('GET', $url, $headers);
-        $items = is_array($res) ? $res : [];
+        $quotes = isset($res['data']) ? $res['data'] : (is_array($res) ? $res : []);
 
-        foreach ($items as $item) {
-            if (!is_array($item)) continue;
-            $tok = (string)($item['exchange_token'] ?? '');
-            $ltp = (float)($item['ltp'] ?? 0);
-            if ($tok && isset($nearestContracts[$tok]) && $ltp >= $minPrem && $ltp <= $maxPrem) {
-                $contract = $nearestContracts[$tok];
-                $contract['ltp'] = $ltp;
-                return $contract;
+        $movers = [];
+        foreach ($quotes as $q) {
+            if (!is_array($q)) continue;
+            $tok = $q['exchange_token'] ?? ($q['instrument_token'] ?? '');
+            $base = $tokToBase[$tok] ?? '';
+            if (!$base) continue;
+
+            $ltp = (float)($q['ltp'] ?? 0);
+            $prevClose = (float)($q['ohlc']['close'] ?? 0);
+            if ($ltp <= 0 || $prevClose <= 0) continue;
+
+            $pct = round((($ltp - $prevClose) / $prevClose) * 100, 2);
+            if (abs($pct) >= 1.2 && abs($pct) <= 4.0) {
+                $movers[] = [
+                    'base' => $base,
+                    'ltp'  => $ltp,
+                    'pct'  => $pct,
+                    'type' => ($pct > 0) ? 'CE' : 'PE'
+                ];
             }
         }
 
+        if (empty($movers)) return null;
+        usort($movers, fn($a, $b) => abs($b['pct']) <=> abs($a['pct']));
+        $topMover = $movers[0];
+
+        // Scan nse_fo CSV for nearest monthly expiry option of $topMover
+        $h = fopen($foCsvFile, 'r');
+        $header = array_map('trim', fgetcsv($h));
+        $colToken   = array_search('pSymbol', $header);
+        $colTrdSym  = array_search('pTrdSymbol', $header);
+        $colName    = array_search('pSymbolName', $header);
+        $colInst    = array_search('pInstType', $header);
+        $colOptType = array_search('pOptionType', $header);
+        $colStrike  = array_search('dStrikePrice;', $header) !== false ? array_search('dStrikePrice;', $header) : array_search('dStrikePrice', $header);
+        $colExpiry  = array_search('lExpiryDate', $header);
+        $colLot     = array_search('lLotSize', $header);
+
+        $nowTs = strtotime(date('Y-m-d') . ' 00:00:00');
+        // Block last 4 days before expiry to avoid SEBI physical delivery margin trap
+        $safeMinExpiryTs = strtotime(date('Y-m-d') . ' +4 days');
+        $contracts = [];
+
+        while (($r = fgetcsv($h)) !== false) {
+            if (!isset($r[$colName], $r[$colOptType], $r[$colStrike])) continue;
+            if (trim($r[$colName]) === $topMover['base'] && trim($r[$colInst]) === 'OPTSTK' && trim($r[$colOptType]) === $topMover['type']) {
+                $expRaw = (int)$r[$colExpiry];
+                $expTs = ($expRaw > 1700000000) ? $expRaw : ($expRaw + 315532800);
+                if ($expTs >= $safeMinExpiryTs) {
+                    $strike = round((float)$r[$colStrike] / 100, 2);
+                    // Only ATM or slightly OTM (within 3% of spot)
+                    $distPct = ($topMover['type'] === 'CE')
+                        ? (($strike - $topMover['ltp']) / $topMover['ltp']) * 100
+                        : (($topMover['ltp'] - $strike) / $topMover['ltp']) * 100;
+
+                    if ($distPct >= -0.5 && $distPct <= 3.0) {
+                        $contracts[] = [
+                            'token'   => trim($r[$colToken]),
+                            'symbol'  => trim($r[$colTrdSym]),
+                            'base'    => $topMover['base'],
+                            'strike'  => $strike,
+                            'type'    => $topMover['type'],
+                            'lotSize' => (int)($r[$colLot] ?? 0),
+                            'expiry'  => $expTs,
+                            'dist'    => $distPct,
+                            'stkPct'  => $topMover['pct']
+                        ];
+                    }
+                }
+            }
+        }
+        fclose($h);
+
+        if (empty($contracts)) return null;
+        usort($contracts, fn($a, $b) => [$a['expiry'], $a['dist']] <=> [$b['expiry'], $b['dist']]);
+        $nearestExp = $contracts[0]['expiry'];
+        $sameExp = array_filter($contracts, fn($c) => $c['expiry'] === $nearestExp);
+
+        $ltps = $this->getBatchLTP(array_column($sameExp, 'token'), 'nse_fo');
+        foreach ($sameExp as $c) {
+            $ltp = $ltps[(string)$c['token']] ?? 0;
+            $cost = $ltp * $c['lotSize'];
+            if ($ltp >= 1.5 && $c['lotSize'] > 0 && $cost <= $maxBudget) {
+                $c['ltp'] = $ltp;
+                $c['cost'] = round($cost, 2);
+                return $c;
+            }
+        }
         return null;
     }
-    // 16. AUTO-DETECT TODAY'S EXPIRY INDEX (NIFTY vs SENSEX)
+
+    // 17. Auto-Detect Today's Expiry Index (NIFTY vs SENSEX)
     public function detectTodaysExpiryIndex()
     {
         $todayStr = date('Y-m-d');
         $todayStart = strtotime($todayStr . ' 00:00:00');
         $todayEnd   = strtotime($todayStr . ' 23:59:59');
 
-        // 1. Check NIFTY in nse_fo CSV
         $nseCsv = $this->downloadMasterCsv('nse_fo');
-        if ($nseCsv && $this->hasExpiryToday($nseCsv, 'NIFTY', 'OPTIDX', $todayStart, $todayEnd)) {
-            return ['index' => 'NIFTY', 'segment' => 'nse_fo', 'step' => 50, 'spike' => 12, 'csv' => $nseCsv];
+        if ($nseCsv && $this->hasExpiryToday($nseCsv, 'NIFTY', $todayStart, $todayEnd)) {
+            return ['index' => 'NIFTY', 'segment' => 'nse_fo', 'spotSeg' => 'nse_cm', 'spotSym' => 'Nifty%2050', 'step' => 50, 'spike' => 12, 'csv' => $nseCsv];
         }
 
-        // 2. Check SENSEX in bse_fo CSV
         $bseCsv = $this->downloadMasterCsv('bse_fo');
-        if ($bseCsv && $this->hasExpiryToday($bseCsv, 'SENSEX', 'IO', $todayStart, $todayEnd)) {
-            return ['index' => 'SENSEX', 'segment' => 'bse_fo', 'step' => 100, 'spike' => 35, 'csv' => $bseCsv];
+        if ($bseCsv && $this->hasExpiryToday($bseCsv, 'SENSEX', $todayStart, $todayEnd)) {
+            return ['index' => 'SENSEX', 'segment' => 'bse_fo', 'spotSeg' => 'bse_cm', 'spotSym' => 'SENSEX', 'step' => 100, 'spike' => 35, 'csv' => $bseCsv];
         }
 
-        return null; // Aaj kisi ki expiry nahi hai
-    }
-
-    private function downloadMasterCsv($segName)
-    {
-        $folder = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
-        if (!is_dir($folder)) mkdir($folder, 0777, true);
-        $csvFile = "{$folder}/{$segName}_" . date('Y-m-d') . ".csv";
-
-        if (file_exists($csvFile) && filesize($csvFile) > 10000) return $csvFile;
-
-        $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
-        $headers = ['Authorization: ' . $this->config['access_token'], 'neo-fin-key: neotradeapi'];
-        $res = $this->request('GET', $url, $headers);
-        $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
-
-        foreach ($paths as $p) {
-            if (stripos($p, $segName) !== false) {
-                $ch = curl_init($p);
-                curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-                curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-                curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-                $data = curl_exec($ch);
-                curl_close($ch);
-                if ($data && strlen($data) > 10000) {
-                    file_put_contents($csvFile, $data);
-                    return $csvFile;
-                }
-            }
-        }
         return null;
     }
 
-    private function hasExpiryToday($csvFile, $symbolName, $instType, $startTs, $endTs)
+    private function hasExpiryToday($csvFile, $symbolName, $startTs, $endTs)
     {
         $h = fopen($csvFile, 'r');
         $header = array_map('trim', fgetcsv($h));
@@ -1032,8 +913,7 @@ class KotakNeoAPI
         return false;
     }
 
-    // 17. UNIVERSAL INDEX LTP (NIFTY ya SENSEX Current Future se Exact Live Price)
-    private $activeIndexToken = null;
+    // 18. Universal Index Spot LTP (With Future Fallback)
     public function getUniversalIndexLTP($cfg)
     {
         $headers = [
@@ -1045,6 +925,16 @@ class KotakNeoAPI
         ];
 
         if ($this->activeIndexToken === null) {
+            // Try Spot Index first
+            $spotUrl = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/{$cfg['spotSeg']}%7C{$cfg['spotSym']}/ltp";
+            $res = $this->request('GET', $spotUrl, $headers);
+            $first = is_array($res) ? reset($res) : null;
+            if (isset($first['ltp']) && (float)$first['ltp'] > 0) {
+                $this->activeIndexToken = 'SPOT';
+                return (float)$first['ltp'];
+            }
+
+            // Fallback to Current Future
             $h = fopen($cfg['csv'], 'r');
             $header = array_map('trim', fgetcsv($h));
             $colTok  = array_search('pSymbol', $header);
@@ -1067,9 +957,15 @@ class KotakNeoAPI
             fclose($h);
             if (!empty($futs)) {
                 usort($futs, fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-                $first = reset($futs);
-                $this->activeIndexToken = $first['token'];
+                $this->activeIndexToken = $futs[0]['token'];
             }
+        }
+
+        if ($this->activeIndexToken === 'SPOT') {
+            $spotUrl = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/{$cfg['spotSeg']}%7C{$cfg['spotSym']}/ltp";
+            $res = $this->request('GET', $spotUrl, $headers);
+            $first = is_array($res) ? reset($res) : null;
+            return isset($first['ltp']) ? (float)$first['ltp'] : null;
         }
 
         if (!$this->activeIndexToken) return null;
@@ -1079,13 +975,13 @@ class KotakNeoAPI
         return isset($firstRes['ltp']) ? (float)$firstRes['ltp'] : null;
     }
 
-    // 18. UNIVERSAL HERO-ZERO STRIKE FINDER (NIFTY & SENSEX Dono Ke Liye)
-    public function getUniversalHeroZeroOption($cfg, $indexLtp, $optionType = 'CE', $minPrem = 1, $maxPrem = 25)
+    // 19. Budget-Safe Hero-Zero Option Finder (Enforces Max ₹2,000 Lot Cost)
+    public function getUniversalHeroZeroOption($cfg, $indexLtp, $optionType = 'CE', $minPrem = 1, $maxPrem = 25, $maxBudget = 2000)
     {
         $step = $cfg['step'];
         $atmStrike = (int)(round($indexLtp / $step) * $step);
         $candidateStrikes = [];
-        for ($i = 0; $i <= 15; $i++) {
+        for ($i = 1; $i <= 18; $i++) {
             $candidateStrikes[] = ($optionType === 'CE') ? ($atmStrike + ($i * $step)) : ($atmStrike - ($i * $step));
         }
 
@@ -1115,7 +1011,7 @@ class KotakNeoAPI
                             'symbol'  => trim($r[$colTrdSym]),
                             'strike'  => $actualStrike,
                             'type'    => $optionType,
-                            'lotSize' => isset($r[$colLot]) ? (int)$r[$colLot] : ($cfg['index'] === 'NIFTY' ? 65 : 20),
+                            'lotSize' => isset($r[$colLot]) ? (int)$r[$colLot] : ($cfg['index'] === 'NIFTY' ? 75 : 20),
                             'expiry'  => $expTs
                         ];
                     }
@@ -1127,10 +1023,9 @@ class KotakNeoAPI
         $nearestContracts = [];
         $queryParts = [];
         foreach ($candidateStrikes as $st) {
-            $stKey = (int)$st;
-            if (!empty($contractsByStrike[$stKey])) {
-                usort($contractsByStrike[$stKey], fn($a, $b) => $a['expiry'] <=> $b['expiry']);
-                $c = reset($contractsByStrike[$stKey]);
+            if (!empty($contractsByStrike[$st])) {
+                usort($contractsByStrike[$st], fn($a, $b) => $a['expiry'] <=> $b['expiry']);
+                $c = $contractsByStrike[$st][0];
                 $tokKey = (string)$c['token'];
                 $nearestContracts[$tokKey] = $c;
                 $queryParts[] = "{$cfg['segment']}|{$tokKey}";
@@ -1154,28 +1049,15 @@ class KotakNeoAPI
             if (!is_array($item)) continue;
             $tok = (string)($item['exchange_token'] ?? '');
             $ltp = (float)($item['ltp'] ?? 0);
-            if ($tok && isset($nearestContracts[$tok]) && $ltp >= $minPrem && $ltp <= $maxPrem) {
+            if ($tok && isset($nearestContracts[$tok])) {
                 $contract = $nearestContracts[$tok];
-                $contract['ltp'] = $ltp;
-                return $contract;
+                $totalCost = $ltp * $contract['lotSize'];
+                if ($ltp >= $minPrem && $ltp <= $maxPrem && $totalCost <= $maxBudget) {
+                    $contract['ltp'] = $ltp;
+                    return $contract;
+                }
             }
         }
         return null;
-    }
-
-    // 19. UNIVERSAL OPTION LTP (nse_fo ya bse_fo)
-    public function getUniversalOptionLTP($segment, $token)
-    {
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("{$segment}|{$token}") . "/ltp";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-        $res = $this->request('GET', $url, $headers);
-        $first = is_array($res) ? reset($res) : null;
-        return isset($first['ltp']) ? (float)$first['ltp'] : null;
     }
 }

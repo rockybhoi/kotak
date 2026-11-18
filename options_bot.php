@@ -1,34 +1,49 @@
 <?php
-// options_bot.php - 5-Minute Candle-by-Candle Nifty 50 Call/Put Algo Bot
+// options_bot.php - Every-Second (1s) NIFTY Options Scalper (12:13 PM Handoff & 03:30 PM Final Stop)
 date_default_timezone_set('Asia/Kolkata');
 require_once 'KotakNeoAPI.php';
 
 $config = require 'config.php';
 $api = new KotakNeoAPI($config);
 
-function roundToTick($price, $tick = 0.05)
+function getOptTradesCountToday($config, $botName)
 {
-    return round(round($price / $tick) * $tick, 2);
+    $logDir = $config['log_folder'] ?? (__DIR__ . '/logs');
+    $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+    if (!file_exists($ledgerFile)) return 0;
+    $data = json_decode(file_get_contents($ledgerFile), true);
+    $count = 0;
+    foreach (($data['trades'] ?? []) as $t) {
+        if (($t['bot'] ?? '') === $botName) $count++;
+    }
+    return $count;
 }
 
-// EMA Calculation Helper
-function calculateEMA($closes, $period)
+function getOptDailyNetPnL($config)
 {
-    $count = count($closes);
-    if ($count < $period) return end($closes);
-    $k = 2 / ($period + 1);
-    $ema = array_sum(array_slice($closes, 0, $period)) / $period;
-    for ($i = $period; $i < $count; $i++) {
-        $ema = ($closes[$i] * $k) + ($ema * (1 - $k));
-    }
-    return round($ema, 2);
+    $logDir = $config['log_folder'] ?? (__DIR__ . '/logs');
+    $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+    if (!file_exists($ledgerFile)) return 0.0;
+    $data = json_decode(file_get_contents($ledgerFile), true);
+    return (float)($data['net_pnl'] ?? 0.0);
 }
+
+$isMorningSession = (date('H:i:s') < '12:14:00');
+$squareOffTime    = $isMorningSession ? '12:12:00' : '15:14:00';
+$botStopTime      = $isMorningSession ? '12:13:00' : '15:30:00';
+$sessionName      = $isMorningSession ? 'SESSION 1 (MORNING)' : 'SESSION 2 (AFTERNOON)';
+
+$maxBudget      = (float)($config['opt_max_budget'] ?? 8500);
+$maxTradesToday = (int)($config['opt_max_trades_day'] ?? 4);
+$slPct          = (float)($config['opt_sl_pct'] ?? 0.15);
+$targetPct      = (float)($config['opt_target_pct'] ?? 0.28);
 
 $modeLabel = $config['paper_trade'] ? 'PAPER TRADING (VIRTUAL OPTIONS)' : 'LIVE REAL MONEY OPTIONS';
-echo "==============================================================\n";
-echo "  NIFTY 50 CANDLE-BY-CANDLE OPTIONS BOT (CE / PE)\n";
-echo "  Mode: {$modeLabel} | Date: " . date('d-M-Y') . "\n";
-echo "==============================================================\n\n";
+echo "=================================================================\n";
+echo "  NIFTY 50 EVERY-SECOND (1s) OPTIONS SCALPER | {$sessionName}\n";
+echo "  Mode: {$modeLabel} | Budget/Trade: ₹{$maxBudget}\n";
+echo "  Square-Off: {$squareOffTime} | Bot Exit: {$botStopTime} | Date: " . date('d-M-Y') . "\n";
+echo "=================================================================\n\n";
 
 try {
     $api->login();
@@ -37,182 +52,207 @@ try {
     die("[" . date('H:i:s') . "] ❌ Startup Login Error: " . $e->getMessage() . "\n");
 }
 
-$candles = [];           // Completed 5-min candles
-$currentBucket = null;   // Current 5-min time slot (e.g., '09:20')
-$liveCandle = null;      // Building candle ['open', 'high', 'low', 'close']
+$tickHistory    = [];
+$vwapSumPV      = 0.0;
+$vwapCount      = 0;
+$activePosition = null;
+$squaredOffDone = false;
+$tradesToday    = getOptTradesCountToday($config, 'NIFTY_OPT_BOT');
+$lastExitTs     = 0;
 
-$activePosition = null;  // Active CE/PE trade details
-$tradesToday = 0;
-$maxTradesPerDay = 2;    // Sideways market protection
-$totalPnl = 0.0;
+echo "[" . date('H:i:s') . "] 📊 Nifty Option Trades Already Taken Today: {$tradesToday}/{$maxTradesToday}\n";
 
 while (true) {
     $currentTime = date('H:i:s');
+    $nowTs = time();
 
-    // 1. Subah 09:15 AM se pehle wait karein
-    if ($currentTime < '09:15:00') {
-        sleep(2);
+    if ($currentTime < '09:16:00') {
+        sleep(1);
         continue;
     }
 
-    // 2. Sham 03:15 PM par Auto Square-Off & Exit
-    if ($currentTime >= '15:15:00') {
-        echo "\n[{$currentTime}] 🔔 Market Closing (15:15). Squaring off any open option position...\n";
+    // 1. Session Square-Off Check (12:12 PM Handoff ya 03:14 PM Final Square-Off)
+    if ($currentTime >= $squareOffTime && !$squaredOffDone) {
+        echo "\n[{$currentTime}] 🔔 Square-Off Time ({$squareOffTime}) Reached. Closing active option position...\n";
         if ($activePosition) {
             $exitLtp = $api->getOptionLTP($activePosition['token']) ?: $activePosition['entry'];
-            if ($activePosition['sl_order_id']) {
-                $api->cancelOrder($activePosition['sl_order_id']);
-            }
+            if ($activePosition['sl_order_id']) $api->cancelOrder($activePosition['sl_order_id']);
             $api->placeOrder($activePosition['symbol'], $activePosition['qty'], 'S', 'MKT', '0', '0', 'nse_fo');
-            $exitPrice = is_numeric($exitLtp) ? (float)$exitLtp : (float)$activePosition['entry'];
-            $pnl = round(($exitPrice - (float)$activePosition['entry']) * (int)$activePosition['qty'], 2);
-            $totalPnl += $pnl;
-            echo "[{$currentTime}] 🏁 EOD Exit {$activePosition['symbol']} @ ₹{$exitLtp} | Trade P&L: ₹{$pnl}\n";
+
+            $resPnl = $api->recordTradePnL('NIFTY_OPT_BOT', $activePosition['symbol'], 'nse_fo', $activePosition['qty'], $activePosition['entry'], $exitLtp);
+            echo "[{$currentTime}] 🏁 Square-Off Exit {$activePosition['symbol']} @ ₹{$exitLtp} | Net P&L: ₹{$resPnl['net']}\n";
             $activePosition = null;
         }
+        $squaredOffDone = true;
+        echo "[{$currentTime}] ⏳ Positions Squared Off. Standing by until {$botStopTime}...\n";
+    }
+
+    // 2. Session Stop Time (12:13 PM Handoff ya 03:30 PM Final Market Close)
+    if ($currentTime >= $botStopTime) {
+        $dayNet = getOptDailyNetPnL($config);
+        echo "\n=================================================================\n";
+        echo "[{$currentTime}] 🛑 NIFTY OPTIONS BOT STOPPED ({$sessionName})\n";
+        echo "   Option Trades Today : {$tradesToday}/{$maxTradesToday}\n";
+        echo "   Combined Day Net P&L: ₹{$dayNet}\n";
+        echo "=================================================================\n";
         break;
     }
 
-    // 3. Nifty 50 Index ka Live LTP fetch karein
-    $niftyLtp = $api->getNiftyIndexLTP();
-    if (!$niftyLtp) {
+    if ($squaredOffDone) {
         sleep(2);
         continue;
     }
 
-    // 4. 5-Minute Candle Builder Logic
-    $minute = (int)date('i');
-    $bucketMinute = floor($minute / 5) * 5;
-    $bucketKey = date('H:') . str_pad($bucketMinute, 2, '0', STR_PAD_LEFT);
+    // 3. Fetch Live Nifty Index LTP Every 1 Second
+    $niftyLtp = $api->getNiftyIndexLTP();
+    if (!$niftyLtp) {
+        sleep(1);
+        continue;
+    }
 
-    if ($currentBucket === null) {
-        $currentBucket = $bucketKey;
-        $liveCandle = ['time' => $bucketKey, 'open' => $niftyLtp, 'high' => $niftyLtp, 'low' => $niftyLtp, 'close' => $niftyLtp];
-        echo "[{$currentTime}] 🕯️ Started tracking 5-Min Candle [{$bucketKey}] | Nifty Open: {$niftyLtp}\n";
-    } elseif ($bucketKey !== $currentBucket) {
-        // Pichhli 5-minute candle close ho gayi!
-        $candles[] = $liveCandle;
-        $closes = array_column($candles, 'close');
-        $ema9  = calculateEMA($closes, 9);
-        $ema21 = calculateEMA($closes, 21);
+    $vwapSumPV += $niftyLtp;
+    $vwapCount++;
+    $intradayVwap = round($vwapSumPV / $vwapCount, 2);
 
-        $color = ($liveCandle['close'] >= $liveCandle['open']) ? 'GREEN 🟢' : 'RED 🔴';
-        echo "\n[{$currentTime}] 🕯️ CANDLE CLOSED [{$liveCandle['time']}] {$color} | O:{$liveCandle['open']} H:{$liveCandle['high']} L:{$liveCandle['low']} C:{$liveCandle['close']} | EMA9:{$ema9} EMA21:{$ema21}\n";
+    $tickHistory[] = ['ts' => $nowTs, 'ltp' => $niftyLtp];
+    while (!empty($tickHistory) && ($nowTs - $tickHistory[0]['ts']) > 180) {
+        array_shift($tickHistory);
+    }
 
-        // Nayi candle shuru karein
-        $currentBucket = $bucketKey;
-        $liveCandle = ['time' => $bucketKey, 'open' => $niftyLtp, 'high' => $niftyLtp, 'low' => $niftyLtp, 'close' => $niftyLtp];
+    // 4. EVERY-SECOND ENTRY ANALYSIS (Pre-handoff 12:05 PM ke baad Session 1 me nayi entry lock)
+    $canEnterNow = ($currentTime >= '09:25:00' && $currentTime <= '14:55:00');
+    if ($isMorningSession && $currentTime >= '12:05:00') {
+        $canEnterNow = false;
+    }
 
-        // 5. SIGNAL DECISION: Call (CE) ya Put (PE) (Kam se kam 3 candles banne ke baad, 09:30 se 14:45 ke beech)
-        if (!$activePosition && $tradesToday < $maxTradesPerDay && count($candles) >= 3 && $currentTime >= '09:30:00' && $currentTime <= '14:45:00') {
-            $signal = null;
-            $bodySize = abs($liveCandle['close'] - $liveCandle['open']);
-
-            // Last closed candle check karein
-            $lastClosed = end($candles);
-            $lastBody = abs($lastClosed['close'] - $lastClosed['open']);
-
-            // Bullish Signal -> Buy CALL (CE)
-            if ($lastClosed['close'] > $lastClosed['open'] && $lastBody >= 8 && $ema9 > $ema21) {
-                $signal = 'CE';
-            }
-            // Bearish Signal -> Buy PUT (PE)
-            elseif ($lastClosed['close'] < $lastClosed['open'] && $lastBody >= 8 && $ema9 < $ema21) {
-                $signal = 'PE';
+    if (!$activePosition && $tradesToday < $maxTradesToday && $canEnterNow) {
+        if (($nowTs - $lastExitTs) >= 180 && !$api->isDailyLossLimitHit() && count($tickHistory) >= 30) {
+            $ltp20sAgo = null;
+            $ltp120sAgo = $tickHistory[0]['ltp'];
+            foreach ($tickHistory as $t) {
+                if (($nowTs - $t['ts']) <= 20) {
+                    $ltp20sAgo = $t['ltp'];
+                    break;
+                }
             }
 
-            if ($signal) {
-                echo "[{$currentTime}] ⚡ SIGNAL DETECTED: BUY NIFTY {$signal} (Nifty @ {$niftyLtp})!\n";
-                try {
-                    $opt = $api->getNiftyATMOption($niftyLtp, $signal);
-                    if (is_array($opt) && isset($opt['token'], $opt['symbol'], $opt['lotSize'])) {
-                        $token = (string) $opt['token'];
-                        $optLtp = $api->getOptionLTP($token);
+            if ($ltp20sAgo !== null) {
+                $fastSpike = round($niftyLtp - $ltp20sAgo, 2);
+                $trendMove = round($niftyLtp - $ltp120sAgo, 2);
+                $signal = null;
 
-                        if (is_numeric($optLtp) && (float) $optLtp > 10) {
-                            $optLtp = (float) $optLtp;
-                            $qty = (int) $opt['lotSize']; // 1 Lot
-                            $sl = roundToTick($optLtp * 0.85);     // 15% Initial Stop-Loss
-                            $target = roundToTick($optLtp * 1.35); // 35% Target
+                if ($niftyLtp > $intradayVwap && $trendMove >= 15 && $fastSpike >= 9) {
+                    $signal = 'CE';
+                } elseif ($niftyLtp < $intradayVwap && $trendMove <= -15 && $fastSpike <= -9) {
+                    $signal = 'PE';
+                }
 
-                            echo "   -> Selected Contract: {$opt['symbol']} | Lot Qty: {$qty} | Option LTP: ₹{$optLtp}\n";
+                if ($signal) {
+                    echo "[{$currentTime}] ⚡ 1s MOMENTUM SIGNAL: NIFTY {$signal} | Nifty: {$niftyLtp} (VWAP: {$intradayVwap} | 20s Spike: {$fastSpike} pts)\n";
+                    try {
+                        $opt = $api->getBudgetNiftyOption($niftyLtp, $signal, $maxBudget);
+                        if ($opt) {
+                            $optLtp = (float)$opt['ltp'];
+                            $qty    = (int)$opt['lotSize'];
+                            $sl     = roundToTick($optLtp * (1 - $slPct));
+                            $target = roundToTick($optLtp * (1 + $targetPct));
+
+                            echo "   -> Contract: {$opt['symbol']} | Lot: {$qty} | Entry: ₹{$optLtp} | Cost: ₹{$opt['cost']}\n";
                             $buyRes = $api->placeOrder($opt['symbol'], $qty, 'B', 'MKT', '0', '0', 'nse_fo');
 
                             if (isset($buyRes['nOrdNo'])) {
                                 $slRes = $api->placeOrder($opt['symbol'], $qty, 'S', 'SL-M', '0', $sl, 'nse_fo');
                                 $activePosition = [
                                     'symbol'      => $opt['symbol'],
-                                    'token'       => $token,
+                                    'token'       => (string)$opt['token'],
                                     'type'        => $signal,
                                     'qty'         => $qty,
                                     'entry'       => $optLtp,
                                     'highest_ltp' => $optLtp,
-                                    'sl'          => (float) $sl,
-                                    'target'      => (float) $target,
+                                    'sl'          => $sl,
+                                    'target'      => $target,
+                                    'cost_locked' => false,
                                     'sl_order_id' => $slRes['nOrdNo'] ?? null
                                 ];
                                 $tradesToday++;
-                                echo "[{$currentTime}] ✅ OPTION POSITION OPEN: {$opt['symbol']} | Entry: ₹{$optLtp} | SL: ₹{$sl} | Target: ₹{$target}\n\n";
+                                echo "[{$currentTime}] ✅ SCALP OPEN: {$opt['symbol']} | Entry: ₹{$optLtp} | SL: ₹{$sl} | Target: ₹{$target}\n\n";
                             }
+                        } else {
+                            echo "[{$currentTime}] ⚠️ No NIFTY {$signal} strike found within ₹{$maxBudget} budget.\n";
+                            $lastExitTs = $nowTs - 120;
                         }
+                    } catch (Exception $e) {
+                        echo "[{$currentTime}] Option Fetch Error: " . $e->getMessage() . "\n";
                     }
-                } catch (Exception $e) {
-                    echo "[{$currentTime}] Option Selection Error: " . $e->getMessage() . "\n";
                 }
             }
         }
-    } else {
-        // Current 5-minute candle update karein
-        if ($niftyLtp > $liveCandle['high']) $liveCandle['high'] = $niftyLtp;
-        if ($niftyLtp < $liveCandle['low'])  $liveCandle['low']  = $niftyLtp;
-        $liveCandle['close'] = $niftyLtp;
     }
 
-    // 6. Active Option Position ka Trailing Stop-Loss aur Target Manage karein
+    // 5. EVERY-SECOND ACTIVE POSITION PROFIT BOOKING & TRAILING SL
     if ($activePosition) {
-        $optLtp = $api->getOptionLTP((string) $activePosition['token']);
+        $optLtp = $api->getOptionLTP($activePosition['token']);
         if (is_numeric($optLtp)) {
-            $optLtp = (float) $optLtp;
+            $optLtp = (float)$optLtp;
+            $exitReason = null;
+            $exitPrice  = $optLtp;
 
-            // Stop-Loss Hit Check
-            if ($optLtp <= (float) $activePosition['sl']) {
-                $pnl = round(((float) $activePosition['sl'] - (float) $activePosition['entry']) * (int) $activePosition['qty'], 2);
-                $totalPnl += $pnl;
-                $tag = ($pnl >= 0) ? '💰 PROFIT LOCKED (TSL)' : '🛑 STOP-LOSS HIT';
-                echo "\n[{$currentTime}] {$tag}: {$activePosition['symbol']} @ ₹{$optLtp} (SL: ₹{$activePosition['sl']}) | Trade P&L: ₹{$pnl}\n\n";
-                $activePosition = null;
-            }
-            // Trailing SL Shift (Har 10% option jump par SL upar khiskayein)
-            elseif ($optLtp > (float) $activePosition['highest_ltp']) {
-                $activePosition['highest_ltp'] = $optLtp;
-                $newSL = roundToTick((float) $activePosition['highest_ltp'] * 0.88);
-                if ($newSL >= ((float) $activePosition['sl'] + 1.0) && $newSL < $optLtp) {
-                    echo "[{$currentTime}] 📈 [OPTION TSL] {$activePosition['symbol']} @ ₹{$optLtp} -> SL shifted: ₹{$activePosition['sl']} ➔ ₹{$newSL}\n";
-                    if ($activePosition['sl_order_id']) {
-                        $api->modifyOrder($activePosition['sl_order_id'], $activePosition['symbol'], $activePosition['qty'], $newSL);
-                    }
-                    $activePosition['sl'] = $newSL;
+            if (!$config['paper_trade'] && $activePosition['sl_order_id']) {
+                if ($api->getOrderStatus($activePosition['sl_order_id']) === 'complete') {
+                    $exitPrice  = $activePosition['sl'];
+                    $exitReason = "🛑 Live SL-M Executed on Exchange @ ₹{$exitPrice}";
                 }
             }
 
-            // Target Hit Check
-            if ($activePosition && $optLtp >= (float) $activePosition['target']) {
-                if ($activePosition['sl_order_id']) {
-                    $api->cancelOrder($activePosition['sl_order_id']);
-                }
+            if (!$exitReason && $optLtp <= $activePosition['sl']) {
+                $exitPrice  = $activePosition['sl'];
+                $exitReason = ($exitPrice >= $activePosition['entry'])
+                    ? "💰 Profit-Lock Trailing SL Hit @ ₹{$exitPrice}"
+                    : "🛑 Initial Stop-Loss Hit @ ₹{$exitPrice}";
+            }
+
+            if (!$exitReason && $optLtp >= $activePosition['target']) {
+                if ($activePosition['sl_order_id']) $api->cancelOrder($activePosition['sl_order_id']);
                 $api->placeOrder($activePosition['symbol'], $activePosition['qty'], 'S', 'MKT', '0', '0', 'nse_fo');
-                $pnl = round(($optLtp - (float) $activePosition['entry']) * (int) $activePosition['qty'], 2);
-                $totalPnl += $pnl;
-                echo "\n[{$currentTime}] 🎯 OPTION TARGET HIT: {$activePosition['symbol']} @ ₹{$optLtp} | Trade P&L: ₹{$pnl}\n\n";
+                $exitPrice  = $optLtp;
+                $exitReason = "🎯 Profit Target Booked @ ₹{$optLtp}";
+            }
+
+            if (!$exitReason && $optLtp > $activePosition['highest_ltp']) {
+                $activePosition['highest_ltp'] = $optLtp;
+                $gainPct = (($optLtp - $activePosition['entry']) / $activePosition['entry']) * 100;
+
+                if ($gainPct >= 10 && !$activePosition['cost_locked']) {
+                    $beSl = roundToTick($activePosition['entry'] * 1.02);
+                    if ($beSl > $activePosition['sl'] && $beSl < $optLtp) {
+                        echo "[{$currentTime}] 🔒 [BREAKEVEN LOCK] {$activePosition['symbol']} +" . round($gainPct, 1) . "% -> SL: ₹{$activePosition['sl']} ➔ ₹{$beSl}\n";
+                        if ($activePosition['sl_order_id']) {
+                            $api->modifyOrder($activePosition['sl_order_id'], $activePosition['symbol'], $activePosition['qty'], $beSl, 'SL-M', 'nse_fo');
+                        }
+                        $activePosition['sl'] = $beSl;
+                        $activePosition['cost_locked'] = true;
+                    }
+                } elseif ($activePosition['cost_locked']) {
+                    $newSl = roundToTick($activePosition['highest_ltp'] * 0.92);
+                    if ($newSl >= ($activePosition['sl'] + 0.50) && $newSl < $optLtp) {
+                        echo "[{$currentTime}] 📈 [FAST TSL] {$activePosition['symbol']} @ ₹{$optLtp} -> SL: ₹{$activePosition['sl']} ➔ ₹{$newSl}\n";
+                        if ($activePosition['sl_order_id']) {
+                            $api->modifyOrder($activePosition['sl_order_id'], $activePosition['symbol'], $activePosition['qty'], $newSl, 'SL-M', 'nse_fo');
+                        }
+                        $activePosition['sl'] = $newSl;
+                    }
+                }
+            }
+
+            if ($exitReason) {
+                $resPnl = $api->recordTradePnL('NIFTY_OPT_BOT', $activePosition['symbol'], 'nse_fo', $activePosition['qty'], $activePosition['entry'], $exitPrice);
+                $dayNet = getOptDailyNetPnL($config);
+                echo "\n[{$currentTime}] 🏁 {$exitReason} | {$activePosition['symbol']} | Gross: ₹{$resPnl['gross']} | Net: ₹{$resPnl['net']} | Day Net: ₹{$dayNet}\n\n";
                 $activePosition = null;
+                $lastExitTs = $nowTs;
             }
         }
     }
 
-    sleep(2);
+    sleep(1);
 }
-
-echo "\n==============================================================\n";
-echo "  END OF DAY OPTIONS SUMMARY (" . date('d-M-Y') . ")\n";
-echo "  Total Trades Taken : {$tradesToday}\n";
-echo "  Total Gross P&L    : ₹{$totalPnl}\n";
