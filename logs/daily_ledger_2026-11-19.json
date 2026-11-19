@@ -1,0 +1,43 @@
+{
+    "net_pnl": -209.97,
+    "gross_pnl": -66,
+    "charges": 143.97,
+    "trades": [
+        {
+            "time": "14:02:16",
+            "bot": "HERO_ZERO_BOT",
+            "symbol": "SENSEX26N1983000CE",
+            "segment": "bse_fo",
+            "qty": 20,
+            "entry": 17.4,
+            "exit": 22.9,
+            "gross": 110,
+            "charges": 48,
+            "net": 62
+        },
+        {
+            "time": "14:09:29",
+            "bot": "HERO_ZERO_BOT",
+            "symbol": "SENSEX26N1982400PE",
+            "segment": "bse_fo",
+            "qty": 20,
+            "entry": 25,
+            "exit": 15,
+            "gross": -200,
+            "charges": 47.85,
+            "net": -247.85
+        },
+        {
+            "time": "14:20:18",
+            "bot": "HERO_ZERO_BOT",
+            "symbol": "SENSEX26N1983100CE",
+            "segment": "bse_fo",
+            "qty": 20,
+            "entry": 23.75,
+            "exit": 24.95,
+            "gross": 24,
+            "charges": 48.12,
+            "net": -24.12
+        }
+    ]
+}
