@@ -1,0 +1,306 @@
+=================================================================
+  KOTAK NEO INTRADAY EQUITY BOT | SESSION 1 (MORNING)
+  Mode: PAPER TRADING (VIRTUAL) | Margin/Stock: ₹1500 (5x = ₹7500)
+  Square-Off: 12:12:00 | Bot Exit: 12:13:00 | Date: 23-Nov-2026
+=================================================================
+
+[09:14:28] ✅ Login Successful! Server: https://e21.kotaksecurities.com
+[09:14:28] 📊 Equity Trades Already Taken Today: 0/2
+
+[09:16:00] 🔍 Scanning Top Liquid Gainers (Max Share Price: ₹7500)...
+ -> Selected Momentum Gainer: ADANIPORTS-EQ | LTP: ₹1951 | Gain: +1.77%
+ -> Selected Momentum Gainer: INFY-EQ | LTP: ₹1114.5 | Gain: +1.5%
+ -> Selected Momentum Gainer: SBIN-EQ | LTP: ₹1180.1 | Gain: +1.29%
+ -> Selected Momentum Gainer: TECHM-EQ | LTP: ₹1764.6 | Gain: +1.05%
+[09:16:00] 📋 Watchlist Ready: TECHM-EQ, INFY-EQ, ADANIPORTS-EQ, SBIN-EQ
+
+[09:16:00] 📊 TECHM-EQ | LTP: ₹1764.3 | ORB High: ₹1764.3 | Low: ₹1764.3
+[09:16:00] 📊 INFY-EQ | LTP: ₹1113.7 | ORB High: ₹1113.7 | Low: ₹1113.7
+[09:16:00] 📊 ADANIPORTS-EQ | LTP: ₹1951.7 | ORB High: ₹1951.7 | Low: ₹1951.7
+[09:16:00] 📊 SBIN-EQ | LTP: ₹1179.8 | ORB High: ₹1179.8 | Low: ₹1179.8
+[09:16:06] 📊 TECHM-EQ | LTP: ₹1763.7 | ORB High: ₹1764.3 | Low: ₹1763.7
+[09:16:06] 📊 INFY-EQ | LTP: ₹1114 | ORB High: ₹1114 | Low: ₹1113.7
+[09:16:06] 📊 ADANIPORTS-EQ | LTP: ₹1951.1 | ORB High: ₹1951.7 | Low: ₹1951.1
+[09:16:06] 📊 SBIN-EQ | LTP: ₹1179.25 | ORB High: ₹1179.8 | Low: ₹1179.25
+[09:16:08] 📊 TECHM-EQ | LTP: ₹1764.7 | ORB High: ₹1764.7 | Low: ₹1763.7
+[09:16:08] 📊 ADANIPORTS-EQ | LTP: ₹1950 | ORB High: ₹1951.7 | Low: ₹1950
+[09:16:08] 📊 SBIN-EQ | LTP: ₹1179.05 | ORB High: ₹1179.8 | Low: ₹1179.05
+[09:16:09] 📊 INFY-EQ | LTP: ₹1114.1 | ORB High: ₹1114.1 | Low: ₹1113.7
+[09:16:09] 📊 SBIN-EQ | LTP: ₹1178.9 | ORB High: ₹1179.8 | Low: ₹1178.9
+[09:16:11] 📊 TECHM-EQ | LTP: ₹1765.3 | ORB High: ₹1765.3 | Low: ₹1763.7
+[09:16:11] 📊 INFY-EQ | LTP: ₹1113.4 | ORB High: ₹1114.1 | Low: ₹1113.4
+[09:16:11] 📊 SBIN-EQ | LTP: ₹1178.8 | ORB High: ₹1179.8 | Low: ₹1178.8
+[09:16:13] 📊 SBIN-EQ | LTP: ₹1178.5 | ORB High: ₹1179.8 | Low: ₹1178.5
+[09:16:15] 📊 TECHM-EQ | LTP: ₹1765.5 | ORB High: ₹1765.5 | Low: ₹1763.7
+[09:16:15] 📊 INFY-EQ | LTP: ₹1114.4 | ORB High: ₹1114.4 | Low: ₹1113.4
+[09:16:15] 📊 SBIN-EQ | LTP: ₹1177.8 | ORB High: ₹1179.8 | Low: ₹1177.8
+[09:16:16] 📊 TECHM-EQ | LTP: ₹1767 | ORB High: ₹1767 | Low: ₹1763.7
+[09:16:16] 📊 INFY-EQ | LTP: ₹1115.1 | ORB High: ₹1115.1 | Low: ₹1113.4
+[09:16:16] 📊 ADANIPORTS-EQ | LTP: ₹1948.9 | ORB High: ₹1951.7 | Low: ₹1948.9
+[09:16:16] 📊 SBIN-EQ | LTP: ₹1177.3 | ORB High: ₹1179.8 | Low: ₹1177.3
+[09:16:18] 📊 INFY-EQ | LTP: ₹1115.6 | ORB High: ₹1115.6 | Low: ₹1113.4
+[09:16:18] 📊 SBIN-EQ | LTP: ₹1176.35 | ORB High: ₹1179.8 | Low: ₹1176.35
+[09:16:20] 📊 ADANIPORTS-EQ | LTP: ₹1946.9 | ORB High: ₹1951.7 | Low: ₹1946.9
+[09:16:21] 📊 INFY-EQ | LTP: ₹1117.9 | ORB High: ₹1117.9 | Low: ₹1113.4
+[09:16:21] 📊 SBIN-EQ | LTP: ₹1176 | ORB High: ₹1179.8 | Low: ₹1176
+[09:16:23] 📊 SBIN-EQ | LTP: ₹1175.9 | ORB High: ₹1179.8 | Low: ₹1175.9
+[09:16:25] 📊 TECHM-EQ | LTP: ₹1770 | ORB High: ₹1770 | Low: ₹1763.7
+[09:16:25] 📊 INFY-EQ | LTP: ₹1118.4 | ORB High: ₹1118.4 | Low: ₹1113.4
+[09:16:25] 📊 SBIN-EQ | LTP: ₹1175.65 | ORB High: ₹1179.8 | Low: ₹1175.65
+[09:16:27] 📊 INFY-EQ | LTP: ₹1118.6 | ORB High: ₹1118.6 | Low: ₹1113.4
+[09:16:27] 📊 SBIN-EQ | LTP: ₹1175.45 | ORB High: ₹1179.8 | Low: ₹1175.45
+[09:16:28] 📊 INFY-EQ | LTP: ₹1119 | ORB High: ₹1119 | Low: ₹1113.4
+[09:16:28] 📊 SBIN-EQ | LTP: ₹1175.05 | ORB High: ₹1179.8 | Low: ₹1175.05
+[09:16:30] 📊 TECHM-EQ | LTP: ₹1773 | ORB High: ₹1773 | Low: ₹1763.7
+[09:16:30] 📊 SBIN-EQ | LTP: ₹1174.65 | ORB High: ₹1179.8 | Low: ₹1174.65
+[09:16:32] 📊 TECHM-EQ | LTP: ₹1774.7 | ORB High: ₹1774.7 | Low: ₹1763.7
+[09:16:32] 📊 INFY-EQ | LTP: ₹1119.5 | ORB High: ₹1119.5 | Low: ₹1113.4
+[09:16:32] 📊 ADANIPORTS-EQ | LTP: ₹1946.4 | ORB High: ₹1951.7 | Low: ₹1946.4
+[09:16:34] 📊 ADANIPORTS-EQ | LTP: ₹1944.6 | ORB High: ₹1951.7 | Low: ₹1944.6
+[09:16:35] 📊 TECHM-EQ | LTP: ₹1774.8 | ORB High: ₹1774.8 | Low: ₹1763.7
+[09:16:35] 📊 ADANIPORTS-EQ | LTP: ₹1940.3 | ORB High: ₹1951.7 | Low: ₹1940.3
+[09:16:35] 📊 SBIN-EQ | LTP: ₹1174.6 | ORB High: ₹1179.8 | Low: ₹1174.6
+[09:16:37] 📊 ADANIPORTS-EQ | LTP: ₹1938.6 | ORB High: ₹1951.7 | Low: ₹1938.6
+[09:16:39] 📊 TECHM-EQ | LTP: ₹1775.3 | ORB High: ₹1775.3 | Low: ₹1763.7
+[09:16:40] 📊 TECHM-EQ | LTP: ₹1775.7 | ORB High: ₹1775.7 | Low: ₹1763.7
+[09:16:40] 📊 INFY-EQ | LTP: ₹1119.9 | ORB High: ₹1119.9 | Low: ₹1113.4
+[09:16:40] 📊 ADANIPORTS-EQ | LTP: ₹1937.4 | ORB High: ₹1951.7 | Low: ₹1937.4
+[09:16:42] 📊 TECHM-EQ | LTP: ₹1776 | ORB High: ₹1776 | Low: ₹1763.7
+[09:16:42] 📊 INFY-EQ | LTP: ₹1120.2 | ORB High: ₹1120.2 | Low: ₹1113.4
+[09:16:44] 📊 TECHM-EQ | LTP: ₹1776.7 | ORB High: ₹1776.7 | Low: ₹1763.7
+[09:16:44] 📊 INFY-EQ | LTP: ₹1120.6 | ORB High: ₹1120.6 | Low: ₹1113.4
+[09:16:46] 📊 TECHM-EQ | LTP: ₹1776.8 | ORB High: ₹1776.8 | Low: ₹1763.7
+[09:16:46] 📊 ADANIPORTS-EQ | LTP: ₹1937.3 | ORB High: ₹1951.7 | Low: ₹1937.3
+[09:16:47] 📊 TECHM-EQ | LTP: ₹1777.1 | ORB High: ₹1777.1 | Low: ₹1763.7
+[09:16:49] 📊 TECHM-EQ | LTP: ₹1778 | ORB High: ₹1778 | Low: ₹1763.7
+[09:16:49] 📊 ADANIPORTS-EQ | LTP: ₹1937 | ORB High: ₹1951.7 | Low: ₹1937
+[09:16:59] 📊 TECHM-EQ | LTP: ₹1779.4 | ORB High: ₹1779.4 | Low: ₹1763.7
+[09:17:06] 📊 TECHM-EQ | LTP: ₹1779.7 | ORB High: ₹1779.7 | Low: ₹1763.7
+[09:17:07] 📊 TECHM-EQ | LTP: ₹1780.4 | ORB High: ₹1780.4 | Low: ₹1763.7
+[09:17:09] 📊 TECHM-EQ | LTP: ₹1780.7 | ORB High: ₹1780.7 | Low: ₹1763.7
+[09:17:11] 📊 TECHM-EQ | LTP: ₹1782.5 | ORB High: ₹1782.5 | Low: ₹1763.7
+[09:17:32] 📊 SBIN-EQ | LTP: ₹1174.5 | ORB High: ₹1179.8 | Low: ₹1174.5
+[09:17:33] 📊 SBIN-EQ | LTP: ₹1174.25 | ORB High: ₹1179.8 | Low: ₹1174.25
+[09:17:35] 📊 SBIN-EQ | LTP: ₹1173.75 | ORB High: ₹1179.8 | Low: ₹1173.75
+[09:17:38] 📊 SBIN-EQ | LTP: ₹1173.1 | ORB High: ₹1179.8 | Low: ₹1173.1
+[09:17:42] 📊 ADANIPORTS-EQ | LTP: ₹1936.5 | ORB High: ₹1951.7 | Low: ₹1936.5
+[09:17:44] 📊 ADANIPORTS-EQ | LTP: ₹1936 | ORB High: ₹1951.7 | Low: ₹1936
+[09:17:45] 📊 ADANIPORTS-EQ | LTP: ₹1932 | ORB High: ₹1951.7 | Low: ₹1932
+[09:17:47] 📊 SBIN-EQ | LTP: ₹1173.05 | ORB High: ₹1179.8 | Low: ₹1173.05
+[09:17:49] 📊 ADANIPORTS-EQ | LTP: ₹1931.4 | ORB High: ₹1951.7 | Low: ₹1931.4
+[09:17:51] 📊 ADANIPORTS-EQ | LTP: ₹1931 | ORB High: ₹1951.7 | Low: ₹1931
+[09:17:54] 📊 ADANIPORTS-EQ | LTP: ₹1930.5 | ORB High: ₹1951.7 | Low: ₹1930.5
+[09:17:56] 📊 ADANIPORTS-EQ | LTP: ₹1929.8 | ORB High: ₹1951.7 | Low: ₹1929.8
+[09:17:57] 📊 ADANIPORTS-EQ | LTP: ₹1928.2 | ORB High: ₹1951.7 | Low: ₹1928.2
+[09:17:57] 📊 SBIN-EQ | LTP: ₹1173 | ORB High: ₹1179.8 | Low: ₹1173
+[09:17:59] 📊 SBIN-EQ | LTP: ₹1172.6 | ORB High: ₹1179.8 | Low: ₹1172.6
+[09:18:04] 📊 ADANIPORTS-EQ | LTP: ₹1928.1 | ORB High: ₹1951.7 | Low: ₹1928.1
+[09:18:04] 📊 SBIN-EQ | LTP: ₹1172.4 | ORB High: ₹1179.8 | Low: ₹1172.4
+[09:18:06] 📊 ADANIPORTS-EQ | LTP: ₹1927.6 | ORB High: ₹1951.7 | Low: ₹1927.6
+[09:18:08] 📊 SBIN-EQ | LTP: ₹1172 | ORB High: ₹1179.8 | Low: ₹1172
+[09:18:10] 📊 SBIN-EQ | LTP: ₹1171.95 | ORB High: ₹1179.8 | Low: ₹1171.95
+[09:18:23] 📊 SBIN-EQ | LTP: ₹1171.9 | ORB High: ₹1179.8 | Low: ₹1171.9
+[09:18:31] 📊 SBIN-EQ | LTP: ₹1171.85 | ORB High: ₹1179.8 | Low: ₹1171.85
+[09:18:33] 📊 SBIN-EQ | LTP: ₹1171.8 | ORB High: ₹1179.8 | Low: ₹1171.8
+[09:18:35] 📊 SBIN-EQ | LTP: ₹1171.4 | ORB High: ₹1179.8 | Low: ₹1171.4
+[09:18:45] 📊 SBIN-EQ | LTP: ₹1171 | ORB High: ₹1179.8 | Low: ₹1171
+[09:18:50] 📊 INFY-EQ | LTP: ₹1113.3 | ORB High: ₹1120.6 | Low: ₹1113.3
+[09:18:52] 📊 ADANIPORTS-EQ | LTP: ₹1926.8 | ORB High: ₹1951.7 | Low: ₹1926.8
+[09:18:52] 📊 SBIN-EQ | LTP: ₹1170.8 | ORB High: ₹1179.8 | Low: ₹1170.8
+[09:18:56] 📊 ADANIPORTS-EQ | LTP: ₹1925.8 | ORB High: ₹1951.7 | Low: ₹1925.8
+[09:18:56] 📊 SBIN-EQ | LTP: ₹1170.5 | ORB High: ₹1179.8 | Low: ₹1170.5
+[09:18:57] 📊 INFY-EQ | LTP: ₹1113.2 | ORB High: ₹1120.6 | Low: ₹1113.2
+[09:18:57] 📊 SBIN-EQ | LTP: ₹1170.15 | ORB High: ₹1179.8 | Low: ₹1170.15
+[09:18:59] 📊 ADANIPORTS-EQ | LTP: ₹1923.6 | ORB High: ₹1951.7 | Low: ₹1923.6
+[09:18:59] 📊 SBIN-EQ | LTP: ₹1170 | ORB High: ₹1179.8 | Low: ₹1170
+[09:19:01] 📊 ADANIPORTS-EQ | LTP: ₹1922.8 | ORB High: ₹1951.7 | Low: ₹1922.8
+[09:19:01] 📊 SBIN-EQ | LTP: ₹1169.4 | ORB High: ₹1179.8 | Low: ₹1169.4
+[09:19:03] 📊 INFY-EQ | LTP: ₹1112.8 | ORB High: ₹1120.6 | Low: ₹1112.8
+[09:19:03] 📊 SBIN-EQ | LTP: ₹1168.8 | ORB High: ₹1179.8 | Low: ₹1168.8
+[09:19:04] 📊 SBIN-EQ | LTP: ₹1168.75 | ORB High: ₹1179.8 | Low: ₹1168.75
+[09:19:06] 📊 SBIN-EQ | LTP: ₹1168.4 | ORB High: ₹1179.8 | Low: ₹1168.4
+[09:19:13] 📊 SBIN-EQ | LTP: ₹1168.3 | ORB High: ₹1179.8 | Low: ₹1168.3
+[09:20:11] 📊 INFY-EQ | LTP: ₹1112.6 | ORB High: ₹1120.6 | Low: ₹1112.6
+[09:20:25] 📊 INFY-EQ | LTP: ₹1112.4 | ORB High: ₹1120.6 | Low: ₹1112.4
+[09:20:29] 📊 INFY-EQ | LTP: ₹1112.3 | ORB High: ₹1120.6 | Low: ₹1112.3
+[09:20:53] 📊 ADANIPORTS-EQ | LTP: ₹1922.2 | ORB High: ₹1951.7 | Low: ₹1922.2
+[09:21:08] 📊 SBIN-EQ | LTP: ₹1167.9 | ORB High: ₹1179.8 | Low: ₹1167.9
+[09:21:12] 📊 SBIN-EQ | LTP: ₹1167.5 | ORB High: ₹1179.8 | Low: ₹1167.5
+[09:21:17] 📊 SBIN-EQ | LTP: ₹1167.3 | ORB High: ₹1179.8 | Low: ₹1167.3
+[09:21:18] 📊 SBIN-EQ | LTP: ₹1167.05 | ORB High: ₹1179.8 | Low: ₹1167.05
+[09:21:20] 📊 SBIN-EQ | LTP: ₹1166.95 | ORB High: ₹1179.8 | Low: ₹1166.95
+[09:21:22] 📊 SBIN-EQ | LTP: ₹1166.9 | ORB High: ₹1179.8 | Low: ₹1166.9
+[09:21:46] 📊 SBIN-EQ | LTP: ₹1166.65 | ORB High: ₹1179.8 | Low: ₹1166.65
+[09:21:55] 📊 SBIN-EQ | LTP: ₹1166.45 | ORB High: ₹1179.8 | Low: ₹1166.45
+[09:22:51] 📊 TECHM-EQ | LTP: ₹1783.4 | ORB High: ₹1783.4 | Low: ₹1763.7
+[09:22:57] 📊 TECHM-EQ | LTP: ₹1784 | ORB High: ₹1784 | Low: ₹1763.7
+[09:23:02] 📊 TECHM-EQ | LTP: ₹1785 | ORB High: ₹1785 | Low: ₹1763.7
+[09:23:16] 📊 ADANIPORTS-EQ | LTP: ₹1922.1 | ORB High: ₹1951.7 | Low: ₹1922.1
+[09:23:19] 📊 ADANIPORTS-EQ | LTP: ₹1921.9 | ORB High: ₹1951.7 | Low: ₹1921.9
+[09:24:13] 📊 ADANIPORTS-EQ | LTP: ₹1921.6 | ORB High: ₹1951.7 | Low: ₹1921.6
+[09:24:17] 📊 ADANIPORTS-EQ | LTP: ₹1921.5 | ORB High: ₹1951.7 | Low: ₹1921.5
+[09:24:17] 📊 SBIN-EQ | LTP: ₹1166.05 | ORB High: ₹1179.8 | Low: ₹1166.05
+[09:24:19] 📊 INFY-EQ | LTP: ₹1112.2 | ORB High: ₹1120.6 | Low: ₹1112.2
+[09:24:19] 📊 ADANIPORTS-EQ | LTP: ₹1921.1 | ORB High: ₹1951.7 | Low: ₹1921.1
+[09:24:19] 📊 SBIN-EQ | LTP: ₹1165.95 | ORB High: ₹1179.8 | Low: ₹1165.95
+[09:24:20] 📊 ADANIPORTS-EQ | LTP: ₹1920.2 | ORB High: ₹1951.7 | Low: ₹1920.2
+[09:24:20] 📊 SBIN-EQ | LTP: ₹1165.45 | ORB High: ₹1179.8 | Low: ₹1165.45
+[09:24:22] 📊 ADANIPORTS-EQ | LTP: ₹1920.1 | ORB High: ₹1951.7 | Low: ₹1920.1
+[09:24:22] 📊 SBIN-EQ | LTP: ₹1165.1 | ORB High: ₹1179.8 | Low: ₹1165.1
+[09:24:36] 📊 SBIN-EQ | LTP: ₹1165 | ORB High: ₹1179.8 | Low: ₹1165
+[09:24:39] 📊 SBIN-EQ | LTP: ₹1164.2 | ORB High: ₹1179.8 | Low: ₹1164.2
+[09:24:53] 📊 SBIN-EQ | LTP: ₹1164.15 | ORB High: ₹1179.8 | Low: ₹1164.15
+[09:24:56] 📊 ADANIPORTS-EQ | LTP: ₹1919.2 | ORB High: ₹1951.7 | Low: ₹1919.2
+[09:24:56] 📊 SBIN-EQ | LTP: ₹1164.1 | ORB High: ₹1179.8 | Low: ₹1164.1
+[09:25:00] 📊 ADANIPORTS-EQ | LTP: ₹1919 | ORB High: ₹1951.7 | Low: ₹1919
+[09:25:00] 📊 SBIN-EQ | LTP: ₹1163.9 | ORB High: ₹1179.8 | Low: ₹1163.9
+[09:25:02] 📊 SBIN-EQ | LTP: ₹1163.75 | ORB High: ₹1179.8 | Low: ₹1163.75
+[09:25:03] 📊 SBIN-EQ | LTP: ₹1163 | ORB High: ₹1179.8 | Low: ₹1163
+[09:25:07] 📊 SBIN-EQ | LTP: ₹1162.95 | ORB High: ₹1179.8 | Low: ₹1162.95
+[09:25:08] 📊 INFY-EQ | LTP: ₹1112.1 | ORB High: ₹1120.6 | Low: ₹1112.1
+[09:25:08] 📊 ADANIPORTS-EQ | LTP: ₹1918.1 | ORB High: ₹1951.7 | Low: ₹1918.1
+[09:25:08] 📊 SBIN-EQ | LTP: ₹1162.2 | ORB High: ₹1179.8 | Low: ₹1162.2
+[09:25:11] 📊 INFY-EQ | LTP: ₹1111.9 | ORB High: ₹1120.6 | Low: ₹1111.9
+[09:25:11] 📊 SBIN-EQ | LTP: ₹1161.5 | ORB High: ₹1179.8 | Low: ₹1161.5
+[09:25:15] 📊 INFY-EQ | LTP: ₹1111.7 | ORB High: ₹1120.6 | Low: ₹1111.7
+[09:25:16] 📊 SBIN-EQ | LTP: ₹1161.45 | ORB High: ₹1179.8 | Low: ₹1161.45
+[09:25:18] 📊 INFY-EQ | LTP: ₹1110.6 | ORB High: ₹1120.6 | Low: ₹1110.6
+[09:25:18] 📊 SBIN-EQ | LTP: ₹1161.2 | ORB High: ₹1179.8 | Low: ₹1161.2
+[09:25:20] 📊 INFY-EQ | LTP: ₹1110.1 | ORB High: ₹1120.6 | Low: ₹1110.1
+[09:25:20] 📊 ADANIPORTS-EQ | LTP: ₹1917.9 | ORB High: ₹1951.7 | Low: ₹1917.9
+[09:25:20] 📊 SBIN-EQ | LTP: ₹1160.9 | ORB High: ₹1179.8 | Low: ₹1160.9
+[09:25:21] 📊 INFY-EQ | LTP: ₹1109 | ORB High: ₹1120.6 | Low: ₹1109
+[09:25:21] 📊 ADANIPORTS-EQ | LTP: ₹1916.3 | ORB High: ₹1951.7 | Low: ₹1916.3
+[09:25:21] 📊 SBIN-EQ | LTP: ₹1160.8 | ORB High: ₹1179.8 | Low: ₹1160.8
+[09:25:23] 📊 SBIN-EQ | LTP: ₹1160.25 | ORB High: ₹1179.8 | Low: ₹1160.25
+[09:25:25] 📊 SBIN-EQ | LTP: ₹1160.15 | ORB High: ₹1179.8 | Low: ₹1160.15
+[09:25:28] 📊 ADANIPORTS-EQ | LTP: ₹1915.7 | ORB High: ₹1951.7 | Low: ₹1915.7
+[09:25:28] 📊 SBIN-EQ | LTP: ₹1159.05 | ORB High: ₹1179.8 | Low: ₹1159.05
+[09:25:32] 📊 ADANIPORTS-EQ | LTP: ₹1915.4 | ORB High: ₹1951.7 | Low: ₹1915.4
+[09:25:34] 📊 ADANIPORTS-EQ | LTP: ₹1915.3 | ORB High: ₹1951.7 | Low: ₹1915.3
+[09:25:35] 📊 SBIN-EQ | LTP: ₹1159 | ORB High: ₹1179.8 | Low: ₹1159
+[09:25:37] 📊 SBIN-EQ | LTP: ₹1158.85 | ORB High: ₹1179.8 | Low: ₹1158.85
+[09:25:39] 📊 SBIN-EQ | LTP: ₹1158.7 | ORB High: ₹1179.8 | Low: ₹1158.7
+[09:25:42] 📊 ADANIPORTS-EQ | LTP: ₹1915.1 | ORB High: ₹1951.7 | Low: ₹1915.1
+[09:25:42] 📊 SBIN-EQ | LTP: ₹1157.85 | ORB High: ₹1179.8 | Low: ₹1157.85
+[09:26:30] 📊 SBIN-EQ | LTP: ₹1157.7 | ORB High: ₹1179.8 | Low: ₹1157.7
+[09:26:32] 📊 SBIN-EQ | LTP: ₹1157.05 | ORB High: ₹1179.8 | Low: ₹1157.05
+[09:26:34] 📊 SBIN-EQ | LTP: ₹1156.35 | ORB High: ₹1179.8 | Low: ₹1156.35
+[09:26:44] 📊 SBIN-EQ | LTP: ₹1156.2 | ORB High: ₹1179.8 | Low: ₹1156.2
+[09:26:45] 📊 SBIN-EQ | LTP: ₹1155.6 | ORB High: ₹1179.8 | Low: ₹1155.6
+[09:26:50] 📊 SBIN-EQ | LTP: ₹1155.15 | ORB High: ₹1179.8 | Low: ₹1155.15
+[09:26:52] 📊 ADANIPORTS-EQ | LTP: ₹1914.5 | ORB High: ₹1951.7 | Low: ₹1914.5
+[09:26:55] 📊 SBIN-EQ | LTP: ₹1154.65 | ORB High: ₹1179.8 | Low: ₹1154.65
+[09:26:57] 📊 ADANIPORTS-EQ | LTP: ₹1914.2 | ORB High: ₹1951.7 | Low: ₹1914.2
+[09:27:09] 📊 SBIN-EQ | LTP: ₹1154.15 | ORB High: ₹1179.8 | Low: ₹1154.15
+[09:28:53] 📊 SBIN-EQ | LTP: ₹1154.1 | ORB High: ₹1179.8 | Low: ₹1154.1
+[09:28:55] 📊 INFY-EQ | LTP: ₹1108.7 | ORB High: ₹1120.6 | Low: ₹1108.7
+[09:28:58] 📊 INFY-EQ | LTP: ₹1108.4 | ORB High: ₹1120.6 | Low: ₹1108.4
+[09:29:00] 📊 ADANIPORTS-EQ | LTP: ₹1913.5 | ORB High: ₹1951.7 | Low: ₹1913.5
+[09:29:00] 📊 SBIN-EQ | LTP: ₹1154 | ORB High: ₹1179.8 | Low: ₹1154
+[09:29:03] 📊 SBIN-EQ | LTP: ₹1153.9 | ORB High: ₹1179.8 | Low: ₹1153.9
+[09:29:05] 📊 SBIN-EQ | LTP: ₹1153.65 | ORB High: ₹1179.8 | Low: ₹1153.65
+[09:29:17] 📊 SBIN-EQ | LTP: ₹1153.5 | ORB High: ₹1179.8 | Low: ₹1153.5
+[09:29:19] 📊 SBIN-EQ | LTP: ₹1153.05 | ORB High: ₹1179.8 | Low: ₹1153.05
+[09:29:38] 📊 INFY-EQ | LTP: ₹1108.2 | ORB High: ₹1120.6 | Low: ₹1108.2
+[09:29:38] 📊 ADANIPORTS-EQ | LTP: ₹1913.3 | ORB High: ₹1951.7 | Low: ₹1913.3
+[09:29:47] 📊 INFY-EQ | LTP: ₹1107.8 | ORB High: ₹1120.6 | Low: ₹1107.8
+[09:29:54] 📊 INFY-EQ | LTP: ₹1107.7 | ORB High: ₹1120.6 | Low: ₹1107.7
+[09:29:57] 📊 INFY-EQ | LTP: ₹1107.4 | ORB High: ₹1120.6 | Low: ₹1107.4
+[09:29:59] 📊 INFY-EQ | LTP: ₹1107 | ORB High: ₹1120.6 | Low: ₹1107
+
+=================================================================
+[09:39:29] 🚀 BREAKOUT BUY (5x MIS): TECHM-EQ @ ₹1785.2
+   Qty: 4 | Total Value: ₹7140.8 | Margin Used: ₹1428.16
+[PAPER nse_cm] B 4 TECHM-EQ (MKT/MIS) | Pr: 0, Trig: 0 -> ID: PAPER_463363
+[PAPER nse_cm] S 4 TECHM-EQ (SL-M/MIS) | Pr: 0, Trig: 1770.9 -> ID: PAPER_240829
+[09:39:29] ✅ OPEN: Entry ₹1785.2 | SL ₹1770.9 | Target ₹1820.95
+=================================================================
+
+
+=================================================================
+[09:45:58] 🚀 BREAKOUT BUY (5x MIS): INFY-EQ @ ₹1120.9
+   Qty: 6 | Total Value: ₹6725.4 | Margin Used: ₹1345.08
+[PAPER nse_cm] B 6 INFY-EQ (MKT/MIS) | Pr: 0, Trig: 0 -> ID: PAPER_287425
+[PAPER nse_cm] S 6 INFY-EQ (SL-M/MIS) | Pr: 0, Trig: 1111.95 -> ID: PAPER_258955
+[09:45:58] ✅ OPEN: Entry ₹1120.9 | SL ₹1111.95 | Target ₹1143.3
+=================================================================
+
+[10:08:01] 📈 [EQUITY TSL] TECHM-EQ @ ₹1799.8 (+1R) -> SL: ₹1770.9 ➔ ₹1791.2
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1791.2
+[10:08:16] 📈 [EQUITY TSL] TECHM-EQ @ ₹1799.9 (+1R) -> SL: ₹1791.2 ➔ ₹1791.3
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1791.3
+[10:08:39] 📈 [EQUITY TSL] TECHM-EQ @ ₹1800 (+1R) -> SL: ₹1791.3 ➔ ₹1791.4
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1791.4
+[10:08:57] 📈 [EQUITY TSL] TECHM-EQ @ ₹1801.6 (+1.1R) -> SL: ₹1791.4 ➔ ₹1793
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1793
+[10:08:59] 📈 [EQUITY TSL] TECHM-EQ @ ₹1802 (+1.2R) -> SL: ₹1793 ➔ ₹1793.4
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1793.4
+[10:09:03] 📈 [EQUITY TSL] TECHM-EQ @ ₹1802.4 (+1.2R) -> SL: ₹1793.4 ➔ ₹1793.8
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1793.8
+[10:09:18] 📈 [EQUITY TSL] TECHM-EQ @ ₹1802.8 (+1.2R) -> SL: ₹1793.8 ➔ ₹1794.2
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1794.2
+[10:09:20] 📈 [EQUITY TSL] TECHM-EQ @ ₹1803 (+1.2R) -> SL: ₹1794.2 ➔ ₹1794.4
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1794.4
+[10:09:28] 📈 [EQUITY TSL] TECHM-EQ @ ₹1803.3 (+1.3R) -> SL: ₹1794.4 ➔ ₹1794.7
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1794.7
+[10:14:02] 📈 [EQUITY TSL] INFY-EQ @ ₹1129.9 (+1R) -> SL: ₹1111.95 ➔ ₹1124.55
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1124.55
+[10:14:11] 📈 [EQUITY TSL] INFY-EQ @ ₹1130 (+1R) -> SL: ₹1124.55 ➔ ₹1124.65
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1124.65
+[10:14:55] 📈 [EQUITY TSL] INFY-EQ @ ₹1130.3 (+1.1R) -> SL: ₹1124.65 ➔ ₹1124.95
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1124.95
+[10:15:04] 📈 [EQUITY TSL] INFY-EQ @ ₹1130.4 (+1.1R) -> SL: ₹1124.95 ➔ ₹1125.05
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1125.05
+[10:15:06] 📈 [EQUITY TSL] INFY-EQ @ ₹1130.5 (+1.1R) -> SL: ₹1125.05 ➔ ₹1125.15
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1125.15
+[10:15:07] 📈 [EQUITY TSL] INFY-EQ @ ₹1130.7 (+1.1R) -> SL: ₹1125.15 ➔ ₹1125.35
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1125.35
+[10:15:40] 📈 [EQUITY TSL] TECHM-EQ @ ₹1803.4 (+1.3R) -> SL: ₹1794.7 ➔ ₹1794.8
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1794.8
+[10:15:44] 📈 [EQUITY TSL] TECHM-EQ @ ₹1803.5 (+1.3R) -> SL: ₹1794.8 ➔ ₹1794.9
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1794.9
+[10:15:46] 📈 [EQUITY TSL] TECHM-EQ @ ₹1803.7 (+1.3R) -> SL: ₹1794.9 ➔ ₹1795.1
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1795.1
+[10:15:47] 📈 [EQUITY TSL] TECHM-EQ @ ₹1804.4 (+1.3R) -> SL: ₹1795.1 ➔ ₹1795.8
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1795.8
+[10:15:51] 📈 [EQUITY TSL] TECHM-EQ @ ₹1804.5 (+1.3R) -> SL: ₹1795.8 ➔ ₹1795.9
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1795.9
+[10:15:53] 📈 [EQUITY TSL] TECHM-EQ @ ₹1804.8 (+1.4R) -> SL: ₹1795.9 ➔ ₹1796.2
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1796.2
+[10:15:54] 📈 [EQUITY TSL] TECHM-EQ @ ₹1805.1 (+1.4R) -> SL: ₹1796.2 ➔ ₹1796.5
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1796.5
+[10:15:56] 📈 [EQUITY TSL] TECHM-EQ @ ₹1806 (+1.5R) -> SL: ₹1796.5 ➔ ₹1797.4
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1797.4
+[10:15:58] 📈 [EQUITY TSL] TECHM-EQ @ ₹1806.2 (+1.5R) -> SL: ₹1797.4 ➔ ₹1797.6
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1797.6
+[10:15:58] 📈 [EQUITY TSL] INFY-EQ @ ₹1130.8 (+1.1R) -> SL: ₹1125.35 ➔ ₹1125.45
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1125.45
+[10:15:59] 📈 [EQUITY TSL] TECHM-EQ @ ₹1806.5 (+1.5R) -> SL: ₹1797.6 ➔ ₹1797.9
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1797.9
+[10:15:59] 📈 [EQUITY TSL] INFY-EQ @ ₹1131 (+1.1R) -> SL: ₹1125.45 ➔ ₹1125.65
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1125.65
+[10:16:03] 📈 [EQUITY TSL] TECHM-EQ @ ₹1807.3 (+1.5R) -> SL: ₹1797.9 ➔ ₹1798.7
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1798.7
+[10:16:11] 📈 [EQUITY TSL] TECHM-EQ @ ₹1807.4 (+1.6R) -> SL: ₹1798.7 ➔ ₹1798.8
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1798.8
+[10:16:11] 📈 [EQUITY TSL] INFY-EQ @ ₹1131.4 (+1.2R) -> SL: ₹1125.65 ➔ ₹1126.05
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1126.05
+[10:16:17] 📈 [EQUITY TSL] INFY-EQ @ ₹1131.6 (+1.2R) -> SL: ₹1126.05 ➔ ₹1126.25
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1126.25
+[10:16:22] 📈 [EQUITY TSL] TECHM-EQ @ ₹1807.8 (+1.6R) -> SL: ₹1798.8 ➔ ₹1799.2
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1799.2
+[10:16:39] 📈 [EQUITY TSL] TECHM-EQ @ ₹1808.7 (+1.6R) -> SL: ₹1799.2 ➔ ₹1800.1
+[PAPER nse_cm] Modified SL Order PAPER_240829 -> New SL: ₹1800.1
+[10:16:39] 📈 [EQUITY TSL] INFY-EQ @ ₹1132 (+1.2R) -> SL: ₹1126.25 ➔ ₹1126.65
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1126.65
+[10:16:41] 📈 [EQUITY TSL] INFY-EQ @ ₹1132.2 (+1.3R) -> SL: ₹1126.65 ➔ ₹1126.85
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1126.85
+[10:16:43] 📈 [EQUITY TSL] INFY-EQ @ ₹1132.3 (+1.3R) -> SL: ₹1126.85 ➔ ₹1126.95
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1126.95
+[10:16:46] 📈 [EQUITY TSL] INFY-EQ @ ₹1132.4 (+1.3R) -> SL: ₹1126.95 ➔ ₹1127.05
+[PAPER nse_cm] Modified SL Order PAPER_258955 -> New SL: ₹1127.05
+
+[10:21:43] 💰 PROFIT LOCKED (TSL HIT) on INFY-EQ @ ₹1127.05 | Gross: ₹36.9 | Net: ₹33.59
+
+[10:36:35] 💰 PROFIT LOCKED (TSL HIT) on TECHM-EQ @ ₹1800.1 | Gross: ₹59.6 | Net: ₹56.08
