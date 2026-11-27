@@ -1,0 +1,164 @@
+<?php
+// BacktestingEngine.php - recorded snapshots par same TradingEngine replay + metrics + calibration + OOS/fold split.
+// LIMITATION: 1-minute resolution (intrabar SL/target path nahi pata); SL fills conservative (min(sl, ltp) - slippage).
+class BacktestingEngine
+{
+    public static function loadDay(string $file): array
+    {
+        $raw = str_ends_with($file, '.gz') ? gzdecode((string)file_get_contents($file)) : file_get_contents($file);
+        $lines = [];
+        foreach (explode("\n", (string)$raw) as $l) {
+            if ($l === '') continue;
+            $j = json_decode($l, true);
+            if (is_array($j) && isset($j['ts'], $j['idx'])) $lines[] = $j;
+        }
+        usort($lines, fn($a, $b) => $a['ts'] <=> $b['ts']);
+        return $lines;
+    }
+
+    // Ek din replay. Return [trades, skips(reason=>count), candlesSeen]
+    public static function runDay(array $cfg, array $lines): array
+    {
+        if (!$lines) return ['trades' => [], 'skips' => [], 'minutes' => 0];
+        $cfg['paper_trade'] = true;
+        $cfg['data_folder'] = sys_get_temp_dir() . '/bt_' . getmypid();
+        $cfg['log_folder'] = $cfg['data_folder'];
+        @mkdir($cfg['data_folder'], 0777, true);
+        $log = new TradingLogger($cfg, 'bt', true);
+        $pnl = new PnLCalculator($cfg, false);
+        $risk = new RiskManagementEngine($cfg, $pnl, null);
+        $exec = new OrderExecutionService($cfg, null, $log);
+        $md = new MarketDataService($cfg);
+        $names = array_keys($lines[0]['idx']);
+        foreach ($names as $n) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
+        $access = new ReplayMarketAccess($cfg['eng_index_segment']);
+        $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names);
+
+        foreach ($lines as $line) {
+            $ts = (int)$line['ts'];
+            foreach ($line['idx'] as $n => $x) {
+                if (!$md->has($n)) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
+                $md->ingestCandle($n, $x['c'], $x['pc'] ?? null);
+            }
+            $md->clearFlags();
+            $access->setSnapshot($line);
+            $engine->manage($ts);
+            $engine->onCandleClose($ts);
+        }
+        $last = end($lines);
+        $engine->forceExit('end of data', (int)$last['ts']);
+
+        $skips = [];
+        foreach ($log->mem as $m) {
+            if ($m[0] !== '{') continue;
+            $j = json_decode($m, true);
+            if (($j['type'] ?? '') === 'skip') {
+                $k = explode(':', (string)$j['WHY_SKIP'])[0] . (isset(explode(':', (string)$j['WHY_SKIP'])[1]) ? ':' . trim(explode(':', (string)$j['WHY_SKIP'])[1]) : '');
+                $k = preg_replace('/[0-9.]+/', '#', substr($k, 0, 70));
+                $skips[$k] = ($skips[$k] ?? 0) + 1;
+            }
+        }
+        arsort($skips);
+        $trades = $engine->trades;
+        foreach ($trades as &$t) $t['date'] = date('Y-m-d', $t['entry_ts']);
+        unset($t);
+        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count($lines)];
+    }
+
+    public static function metrics(array $trades): array
+    {
+        $n = count($trades);
+        if ($n === 0) return ['n' => 0];
+        $nets = array_column($trades, 'net');
+        $wins = array_filter($nets, fn($x) => $x > 0);
+        $loss = array_filter($nets, fn($x) => $x <= 0);
+        $gw = array_sum($wins);
+        $gl = abs(array_sum($loss));
+        $cum = 0;
+        $peak = 0;
+        $dd = 0;
+        $consec = 0;
+        $maxConsec = 0;
+        foreach ($nets as $x) {
+            $cum += $x;
+            $peak = max($peak, $cum);
+            $dd = max($dd, $peak - $cum);
+            $consec = $x <= 0 ? $consec + 1 : 0;
+            $maxConsec = max($maxConsec, $consec);
+        }
+        return [
+            'n' => $n, 'win_rate' => round(count($wins) / $n, 3), 'loss_rate' => round(count($loss) / $n, 3),
+            'avg_win' => count($wins) ? round($gw / count($wins), 2) : 0, 'avg_loss' => count($loss) ? round(-$gl / count($loss), 2) : 0,
+            'profit_factor' => $gl > 0 ? round($gw / $gl, 2) : null, 'expectancy' => round(array_sum($nets) / $n, 2),
+            'total_net' => round(array_sum($nets), 2), 'gross' => round(array_sum(array_column($trades, 'gross')), 2), 'charges' => round(array_sum(array_column($trades, 'charges')), 2),
+            'max_drawdown' => round($dd, 2), 'max_consec_losses' => $maxConsec,
+            'avg_hold_min' => round(array_sum(array_map(fn($t) => ($t['exit_ts'] - $t['entry_ts']) / 60, $trades)) / $n, 1),
+        ];
+    }
+
+    public static function breakdown(array $trades, callable $keyFn): array
+    {
+        $g = [];
+        foreach ($trades as $t) $g[$keyFn($t)][] = $t;
+        ksort($g);
+        return array_map(fn($x) => self::metrics($x), $g);
+    }
+
+    public static function calibration(array $trades): array
+    {
+        $b = [];
+        foreach ($trades as $t) {
+            $k = number_format(floor($t['confidence'] * 10) / 10, 1);
+            $b[$k][] = $t;
+        }
+        ksort($b);
+        return array_map(function ($x) {
+            $m = self::metrics($x);
+            return ['n' => $m['n'], 'win_rate' => $m['win_rate'], 'expectancy' => $m['expectancy']];
+        }, $b);
+    }
+
+    public static function verdict(array $m): string
+    {
+        if (($m['n'] ?? 0) < 30) return 'INSUFFICIENT SAMPLE (n=' . ($m['n'] ?? 0) . ' < 30): koi conclusion nahi nikal sakte.';
+        if ($m['expectancy'] <= 0) return 'NEGATIVE/ZERO expectancy after costs: live ke layak nahi.';
+        if (($m['profit_factor'] ?? 0) < 1.2) return 'Expectancy positive par profit factor < 1.2: marginal, noise ho sakta he.';
+        return 'Candidate: positive OOS expectancy. Phir bhi paper-forward test (4+ hafte) zaroori; live nahi.';
+    }
+
+    // Poora run: days => IS/OOS + folds. $days: date => lines
+    public static function run(array $cfg, array $days): array
+    {
+        ksort($days);
+        $dates = array_keys($days);
+        $all = [];
+        $skips = [];
+        foreach ($days as $d => $lines) {
+            $r = self::runDay($cfg, $lines);
+            $all = array_merge($all, $r['trades']);
+            foreach ($r['skips'] as $k => $v) $skips[$k] = ($skips[$k] ?? 0) + $v;
+        }
+        arsort($skips);
+        $nd = count($dates);
+        $cut = (int)floor($nd * (1 - $cfg['bt_oos_fraction']));
+        $isDates = array_slice($dates, 0, max(1, $cut));
+        $oosDates = array_slice($dates, max(1, $cut));
+        $is = array_values(array_filter($all, fn($t) => in_array($t['date'], $isDates, true)));
+        $oos = array_values(array_filter($all, fn($t) => in_array($t['date'], $oosDates, true)));
+        $folds = [];
+        $k = min(3, $nd);
+        for ($i = 0; $i < $k; $i++) {
+            $fd = array_slice($dates, (int)floor($i * $nd / $k), (int)(floor(($i + 1) * $nd / $k) - floor($i * $nd / $k)));
+            $folds[] = ['days' => $fd, 'm' => self::metrics(array_values(array_filter($all, fn($t) => in_array($t['date'], $fd, true))))];
+        }
+        return [
+            'days' => $nd, 'overall' => self::metrics($all), 'in_sample' => ['days' => $isDates, 'm' => self::metrics($is)], 'out_of_sample' => ['days' => $oosDates, 'm' => self::metrics($oos)],
+            'folds' => $folds,
+            'by_index' => self::breakdown($all, fn($t) => $t['index']), 'by_regime' => self::breakdown($all, fn($t) => $t['regime']),
+            'by_hour' => self::breakdown($all, fn($t) => date('H', $t['entry_ts']) . 'h'),
+            'by_expiry_type' => self::breakdown($all, fn($t) => date('Y-m-d', $t['expiry']) === date('Y-m-d', $t['entry_ts']) ? 'expiry_day' : 'normal_day'),
+            'confidence_calibration' => self::calibration($all), 'top_skip_reasons' => array_slice($skips, 0, 12, true),
+            'verdict_oos' => self::verdict(self::metrics($oos)), 'trades' => $all,
+        ];
+    }
+}

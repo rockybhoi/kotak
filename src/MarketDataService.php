@@ -1,0 +1,174 @@
+<?php
+// MarketDataService.php - per-index state: 1-min candles (closed + forming), VWAP/TWAP, day levels.
+// Live aur backtest dono ingest() se data dete hain => same logic.
+class MarketDataService
+{
+    private array $cfg;
+    public array $idx = [];
+
+    public function __construct(array $cfg)
+    {
+        $this->cfg = $cfg;
+    }
+
+    public function register(string $name, string $segment, array $meta = []): void
+    {
+        $this->idx[$name] = $meta + [
+            'name' => $name, 'segment' => $segment, 'candles' => [], 'cur' => null, 'ltp' => null,
+            'prev_close' => null, 'day_open' => null, 'day_high' => null, 'day_low' => null,
+            'last_cum_vol' => null, 'pv' => 0.0, 'vol' => 0.0, 'tp_sum' => 0.0, 'tp_n' => 0,
+            'has_volume' => false, 'closed_flag' => false, 'last_close_ts' => null,
+            'pdh' => null, 'pdl' => null,
+        ];
+    }
+
+    // Crash-recovery / session handoff: candles + accumulators file me save/restore (sirf aaj ki date ka)
+    public function save(string $file): void
+    {
+        atomicWrite($file, json_encode(['date' => date('Y-m-d'), 'idx' => $this->idx]));
+    }
+
+    public function restore(string $file): bool
+    {
+        if (!is_file($file)) return false;
+        $d = json_decode((string)file_get_contents($file), true);
+        if (!is_array($d) || ($d['date'] ?? '') !== date('Y-m-d')) return false;
+        foreach ($d['idx'] as $n => $s) if (isset($this->idx[$n])) $this->idx[$n] = $s + $this->idx[$n];
+        $this->clearFlags();
+        return true;
+    }
+
+    public function has(string $name): bool
+    {
+        return isset($this->idx[$name]);
+    }
+
+    public function setPrevDayLevels(string $name, ?float $h, ?float $l): void
+    {
+        if (isset($this->idx[$name])) {
+            $this->idx[$name]['pdh'] = $h;
+            $this->idx[$name]['pdl'] = $l;
+        }
+    }
+
+    // ts = epoch seconds. cumVol = cumulative traded volume (day) ya null.
+    public function ingest(string $name, int $ts, float $ltp, ?float $cumVol = null, ?float $prevClose = null): void
+    {
+        if (!isset($this->idx[$name]) || $ltp <= 0) return;
+        $s = &$this->idx[$name];
+        $minute = intdiv($ts, 60) * 60;
+        if ($prevClose !== null && $prevClose > 0) $s['prev_close'] = $prevClose;
+        if ($s['day_open'] === null) $s['day_open'] = $ltp;
+        $s['day_high'] = $s['day_high'] === null ? $ltp : max($s['day_high'], $ltp);
+        $s['day_low'] = $s['day_low'] === null ? $ltp : min($s['day_low'], $ltp);
+        $s['ltp'] = $ltp;
+
+        $dv = null;
+        if ($cumVol !== null) {
+            if ($s['last_cum_vol'] !== null && $cumVol >= $s['last_cum_vol']) $dv = $cumVol - $s['last_cum_vol'];
+            $s['last_cum_vol'] = $cumVol;
+            if ($dv !== null) $s['has_volume'] = true;
+        }
+        if ($dv !== null && $dv > 0) {
+            $s['pv'] += $ltp * $dv;
+            $s['vol'] += $dv;
+        }
+        $s['tp_sum'] += $ltp;
+        $s['tp_n']++;
+
+        if ($s['cur'] === null) {
+            $s['cur'] = ['t' => $minute, 'o' => $ltp, 'h' => $ltp, 'l' => $ltp, 'c' => $ltp, 'v' => $dv];
+            return;
+        }
+        if ($s['cur']['t'] === $minute) {
+            $s['cur']['h'] = max($s['cur']['h'], $ltp);
+            $s['cur']['l'] = min($s['cur']['l'], $ltp);
+            $s['cur']['c'] = $ltp;
+            if ($dv !== null) $s['cur']['v'] = ($s['cur']['v'] ?? 0) + $dv;
+        } else {
+            // naya minute: purani candle close. Gap minutes (data nahi aaya) ko flat candle se bharte nahi - sirf close karte hain.
+            $s['candles'][] = $s['cur'];
+            $s['closed_flag'] = true;
+            $s['last_close_ts'] = $s['cur']['t'] + 60;
+            $s['cur'] = ['t' => $minute, 'o' => $ltp, 'h' => $ltp, 'l' => $ltp, 'c' => $ltp, 'v' => $dv];
+        }
+    }
+
+
+    // Recorded/replay candle seedha daalo (backtest). Live me ingest() use hota he.
+    public function ingestCandle(string $name, array $c, ?float $prevClose = null): void
+    {
+        if (!isset($this->idx[$name])) return;
+        $s = &$this->idx[$name];
+        if ($prevClose !== null && $prevClose > 0) $s['prev_close'] = $prevClose;
+        if ($s['day_open'] === null) $s['day_open'] = $c['o'];
+        $s['day_high'] = $s['day_high'] === null ? $c['h'] : max($s['day_high'], $c['h']);
+        $s['day_low'] = $s['day_low'] === null ? $c['l'] : min($s['day_low'], $c['l']);
+        $s['ltp'] = $c['c'];
+        $s['tp_sum'] += $c['c'];
+        $s['tp_n']++;
+        if (($c['v'] ?? null) !== null) {
+            $s['has_volume'] = true;
+            $s['pv'] += (($c['h'] + $c['l'] + $c['c']) / 3) * $c['v'];
+            $s['vol'] += $c['v'];
+        }
+        $s['candles'][] = $c;
+        $s['closed_flag'] = true;
+        $s['last_close_ts'] = $c['t'] + 60;
+    }
+
+    // Kisi index ki candle abhi close hui? (read-and-clear)
+    public function popClosed(string $name): bool
+    {
+        $f = $this->idx[$name]['closed_flag'] ?? false;
+        if ($f) $this->idx[$name]['closed_flag'] = false;
+        return $f;
+    }
+
+    public function anyNewClose(): bool
+    {
+        foreach ($this->idx as $s) if ($s['closed_flag']) return true;
+        return false;
+    }
+
+    public function clearFlags(): void
+    {
+        foreach ($this->idx as $k => $_) $this->idx[$k]['closed_flag'] = false;
+    }
+
+    public function candles(string $name): array
+    {
+        return $this->idx[$name]['candles'] ?? [];
+    }
+
+    public function ltp(string $name): ?float
+    {
+        return $this->idx[$name]['ltp'] ?? null;
+    }
+
+    // Volume feed ho to asli VWAP, warna TWAP (naam alag - jhooth nahi bolte)
+    public function vwap(string $name): ?array
+    {
+        $s = $this->idx[$name] ?? null;
+        if (!$s) return null;
+        if ($s['has_volume'] && $s['vol'] > 0) return ['value' => $s['pv'] / $s['vol'], 'kind' => 'vwap'];
+        if ($s['tp_n'] > 0) return ['value' => $s['tp_sum'] / $s['tp_n'], 'kind' => 'twap'];
+        return null;
+    }
+
+    // Opening range: 09:15 se 09:30 ki candles
+    public function orb(string $name): ?array
+    {
+        $hi = $lo = null;
+        foreach ($this->candles($name) as $k) {
+            $hm = date('H:i', $k['t']);
+            if ($hm >= '09:15' && $hm < '09:30') {
+                $hi = $hi === null ? $k['h'] : max($hi, $k['h']);
+                $lo = $lo === null ? $k['l'] : min($lo, $k['l']);
+            }
+        }
+        $last = end($this->idx[$name]['candles']);
+        if ($hi === null || $last === false || date('H:i', $last['t']) < '09:30') return null; // range poori nahi bani
+        return ['high' => $hi, 'low' => $lo];
+    }
+}

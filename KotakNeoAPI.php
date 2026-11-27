@@ -18,6 +18,8 @@ class KotakNeoAPI
     public $tradingSid   = '';
     public $baseUrl      = '';
 
+    private $lastCallAt      = 0.0;
+    private $forceFresh      = false;
     private $niftyProxyToken   = null;
     private $niftyProxySegment = 'nse_cm';
     private $activeIndexToken  = null;
@@ -59,8 +61,73 @@ class KotakNeoAPI
         return str_pad($otp, 6, '0', STR_PAD_LEFT);
     }
 
-    // 2. Two-Step TOTP + MPIN Login
+    // 2. Shared-session login: ek hi process fresh login karta hai (flock), baaki cached session use karte hain.
+    //    Isse 4 bots ek saath chalne par same TOTP/MPIN se multiple logins nahi hote.
     public function login()
+    {
+        $dir = $this->config['data_folder'] ?? (__DIR__ . '/data');
+        if (!is_dir($dir)) mkdir($dir, 0777, true);
+        $lock = fopen($dir . '/login.lock', 'c');
+        if ($lock) flock($lock, LOCK_EX);
+        try {
+            $cacheFile = $dir . '/session_' . date('Y-m-d') . '.json';
+            $maxAge = (int)($this->config['session_max_age'] ?? 21600);
+            if (!$this->forceFresh && file_exists($cacheFile)) {
+                $c = json_decode((string)file_get_contents($cacheFile), true);
+                if (is_array($c) && !empty($c['token']) && !empty($c['baseUrl']) && (time() - (int)($c['ts'] ?? 0)) < $maxAge) {
+                    $this->tradingToken = $c['token'];
+                    $this->tradingSid   = $c['sid'];
+                    $this->baseUrl      = $c['baseUrl'];
+                    if ($this->sessionLooksValid()) return true;
+                }
+            }
+            $this->loginFresh();
+            file_put_contents($cacheFile, json_encode([
+                'token' => $this->tradingToken, 'sid' => $this->tradingSid,
+                'baseUrl' => $this->baseUrl, 'ts' => time()
+            ]), LOCK_EX);
+            @chmod($cacheFile, 0600);
+            return true;
+        } finally {
+            if ($lock) {
+                flock($lock, LOCK_UN);
+                fclose($lock);
+            }
+        }
+    }
+
+    // Session expire / auth fail par bots isse naya login karwate hain
+    public function relogin()
+    {
+        $this->forceFresh = true;
+        try {
+            return $this->login();
+        } finally {
+            $this->forceFresh = false;
+        }
+    }
+
+    private function sessionLooksValid()
+    {
+        try {
+            $res = $this->request('GET', $this->baseUrl . '/quick/user/orders', [
+                'Auth: ' . $this->tradingToken,
+                'Sid: ' . $this->tradingSid,
+                'neo-fin-key: neotradeapi',
+                'Content-Type: application/x-www-form-urlencoded'
+            ]);
+        } catch (Throwable $e) {
+            return true; // network issue: session ko invalid nahi maan sakte
+        }
+        $txt = strtolower(json_encode($res));
+        foreach (['unauthor', 'invalid session', 'invalid token', 'token expired', 'session expired', 'invalid auth'] as $w) {
+            if (strpos($txt, $w) !== false) return false;
+        }
+        return true;
+    }
+
+    // 2b. Two-Step TOTP + MPIN Login (fresh)
+    public function loginFresh()
     {
         $totp = $this->generateTOTP($this->config['totp_secret']);
 
@@ -157,8 +224,16 @@ class KotakNeoAPI
         return ['gross' => $grossPnl, 'charges' => $charges, 'net' => $netPnl];
     }
 
+    // Telegram /kill ya /pause se bana flag: sabhi bots (purane bhi) naye entries band kar dete hain
+    public function isTradingBlocked()
+    {
+        $dir = $this->config['data_folder'] ?? (__DIR__ . '/data');
+        return file_exists($dir . '/KILL') || file_exists($dir . '/PAUSE');
+    }
+
     public function isDailyLossLimitHit()
     {
+        if ($this->isTradingBlocked()) return true;
         $maxLoss = (float)($this->config['max_daily_loss'] ?? 1500);
         $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
         $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
@@ -408,7 +483,7 @@ class KotakNeoAPI
     }
 
     // 11. FIXED Multi-Segment Modify SL Order
-    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M', $segment = 'nse_cm')
+    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M', $segment = 'nse_cm', $transactionType = 'S', $price = '0')
     {
         $product = ($segment === 'nse_cm') ? 'MIS' : ($this->config['fo_product'] ?? 'MIS');
 
@@ -433,8 +508,8 @@ class KotakNeoAPI
             'dq' => '0',
             'vd' => 'DAY',
             'ts' => $tradingSymbol,
-            'tt' => 'S',
-            'pr' => '0',
+            'tt' => $transactionType,
+            'pr' => (string)$price,
             'tp' => (string)$newTriggerPrice,
             'qt' => (string)$qty,
             'no' => (string)$orderId,
@@ -446,16 +521,23 @@ class KotakNeoAPI
     }
 
     // 12. HTTP Request Handler with Rate-Limit (429) Retry Protection
-    private function request($method, $url, $headers, $body = null, $retry = 1)
+    private function request($method, $url, $headers, $body = null, $retry = 3)
     {
+        // Throttle: 2 API calls ke beech minimum gap (rate limit se bachne ke liye)
+        $minGap = (float)($this->config['min_call_gap'] ?? 0.35);
+        $gap = microtime(true) - $this->lastCallAt;
+        if ($gap < $minGap) usleep((int)(($minGap - $gap) * 1000000));
+        $this->lastCallAt = microtime(true);
+
+        $verify = !empty($this->config['ssl_verify']);
         $ch = curl_init();
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
         curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
         curl_setopt($ch, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, $verify);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $verify ? 2 : 0);
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
         curl_setopt($ch, CURLOPT_TIMEOUT, 20);
 
@@ -468,21 +550,80 @@ class KotakNeoAPI
         if (curl_errno($ch)) {
             $err = curl_error($ch);
             curl_close($ch);
+            if ($retry > 0 && $method === 'GET') { // GET safe he; POST (orders) ko blind retry nahi karte
+                sleep(1);
+                return $this->request($method, $url, $headers, $body, $retry - 1);
+            }
             throw new Exception("cURL Error: " . $err);
         }
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
 
-        if ($httpCode === 429 && $retry > 0) {
-            usleep(600000); // 600ms backoff on rate limit
+        $decoded = json_decode((string)$response, true);
+        $limited = ($httpCode === 429) || (is_array($decoded) && stripos(json_encode($decoded), 'too many') !== false);
+        if ($limited && $retry > 0) {
+            usleep(800000 * (4 - $retry));
             return $this->request($method, $url, $headers, $body, $retry - 1);
         }
-
-        $decoded = json_decode($response, true);
         if ($decoded === null) {
-            throw new Exception("HTTP {$httpCode} Raw Response: " . substr($response, 0, 300));
+            throw new Exception("HTTP {$httpCode} Raw Response: " . substr((string)$response, 0, 300));
         }
         return $decoded;
+    }
+
+    // 12B. Generic quotes (ltp ya all) ek segment ke tokens ke liye. Return: token => raw item
+    public function getQuotes($segment, array $tokens, $kind = 'ltp')
+    {
+        $out = [];
+        $headers = [
+            'Authorization: ' . $this->config['access_token'],
+            'Auth: ' . $this->tradingToken,
+            'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi',
+            'Content-Type: application/json'
+        ];
+        foreach (array_chunk(array_values($tokens), 30) as $chunk) {
+            $parts = [];
+            foreach ($chunk as $t) $parts[] = "{$segment}|{$t}";
+            $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $parts)) . "/" . $kind;
+            $res = $this->request('GET', $url, $headers);
+            $items = isset($res['data']) ? $res['data'] : (is_array($res) ? $res : []);
+            foreach ($items as $item) {
+                if (!is_array($item)) continue;
+                $tok = $item['exchange_token'] ?? ($item['instrument_token'] ?? null);
+                if ($tok !== null) $out[(string)$tok] = $item;
+            }
+        }
+        return $out;
+    }
+
+    // 12C. Poora order book (broker-confirmed status, avg price, filled qty). Fail par null.
+    public function getOrderBook()
+    {
+        if (!empty($this->config['paper_trade'])) return [];
+        $res = $this->request('GET', $this->baseUrl . '/quick/user/orders', [
+            'Auth: ' . $this->tradingToken,
+            'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi',
+            'Content-Type: application/x-www-form-urlencoded'
+        ]);
+        if (isset($res['data']) && is_array($res['data'])) return $res['data'];
+        return null;
+    }
+
+    public function getOrderDetail($orderId)
+    {
+        $book = $this->getOrderBook();
+        if ($book === null) return null;
+        foreach ($book as $o) {
+            if (isset($o['nOrdNo']) && (string)$o['nOrdNo'] === (string)$orderId) return $o;
+        }
+        return null;
+    }
+
+    public function getConfig($key, $default = null)
+    {
+        return $this->config[$key] ?? $default;
     }
 
     // 13. Top Liquid Gainers Scanner (With 5x MIS Buying Power Awareness)
@@ -1059,5 +1200,26 @@ class KotakNeoAPI
             }
         }
         return null;
+    }
+
+    // Daily / session P&L summary Telegram par (workflow isko call karta he)
+    public function sendDailySummaryTelegram($label = 'DAILY REPORT')
+    {
+        require_once __DIR__ . '/src/Telegram.php';
+        $tg = new Telegram($this->config);
+        $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
+        $file = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+        $d = file_exists($file) ? json_decode((string)file_get_contents($file), true) : null;
+        $mode = !empty($this->config['paper_trade']) ? 'PAPER' : 'LIVE';
+        $msg = "📊 <b>{$label}</b> ({$mode}) " . date('d-M-Y H:i') . "\n";
+        if (!is_array($d) || empty($d['trades'])) {
+            $msg .= "Aaj koi trade nahi hua.";
+        } else {
+            $msg .= "Trades: " . count($d['trades']) . " | Gross: ₹" . ($d['gross_pnl'] ?? 0) . " | Charges: ₹" . ($d['charges'] ?? 0) . " | <b>Net: ₹" . ($d['net_pnl'] ?? 0) . "</b>\n";
+            foreach (array_slice($d['trades'], -10) as $t) {
+                $msg .= "• {$t['time']} {$t['bot']} {$t['symbol']} net ₹{$t['net']}\n";
+            }
+        }
+        return $tg->send($msg);
     }
 }
