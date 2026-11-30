@@ -1,9 +1,9 @@
 <?php
 // options_bot.php - Every-Second (1s) NIFTY Options Scalper (12:13 PM Handoff & 03:30 PM Final Stop)
 date_default_timezone_set('Asia/Kolkata');
-require_once 'KotakNeoAPI.php';
+require_once __DIR__ . '/KotakNeoAPI.php';
 
-$config = require 'config.php';
+$config = require __DIR__ . '/config.php';
 $api = new KotakNeoAPI($config);
 
 function getOptTradesCountToday($config, $botName)
@@ -53,8 +53,8 @@ try {
 }
 
 $tickHistory    = [];
-$vwapSumPV      = 0.0;
-$vwapCount      = 0;
+$samplePriceSum      = 0.0;
+$sampleCount      = 0;
 $activePosition = null;
 $squaredOffDone = false;
 $tradesToday    = getOptTradesCountToday($config, 'NIFTY_OPT_BOT');
@@ -110,9 +110,9 @@ while (true) {
         continue;
     }
 
-    $vwapSumPV += $niftyLtp;
-    $vwapCount++;
-    $intradayVwap = round($vwapSumPV / $vwapCount, 2);
+    $samplePriceSum += $niftyLtp;
+    $sampleCount++;
+    $sampleMean = round($samplePriceSum / $sampleCount, 2);
 
     $tickHistory[] = ['ts' => $nowTs, 'ltp' => $niftyLtp];
     while (!empty($tickHistory) && ($nowTs - $tickHistory[0]['ts']) > 180) {
@@ -128,7 +128,10 @@ while (true) {
     if (!$activePosition && $tradesToday < $maxTradesToday && $canEnterNow) {
         if (($nowTs - $lastExitTs) >= 180 && !$api->isDailyLossLimitHit() && count($tickHistory) >= 30) {
             $ltp20sAgo = null;
-            $ltp120sAgo = $tickHistory[0]['ltp'];
+            $ltp120sAgo = null;
+            foreach ($tickHistory as $t) {
+                if ($t['ts'] <= $nowTs - 120) $ltp120sAgo = $t['ltp'];
+            }
             foreach ($tickHistory as $t) {
                 if (($nowTs - $t['ts']) <= 20) {
                     $ltp20sAgo = $t['ltp'];
@@ -136,19 +139,19 @@ while (true) {
                 }
             }
 
-            if ($ltp20sAgo !== null) {
+            if ($ltp20sAgo !== null && $ltp120sAgo !== null) {
                 $fastSpike = round($niftyLtp - $ltp20sAgo, 2);
                 $trendMove = round($niftyLtp - $ltp120sAgo, 2);
                 $signal = null;
 
-                if ($niftyLtp > $intradayVwap && $trendMove >= 15 && $fastSpike >= 9) {
+                if ($niftyLtp > $sampleMean && $trendMove >= 15 && $fastSpike >= 9) {
                     $signal = 'CE';
-                } elseif ($niftyLtp < $intradayVwap && $trendMove <= -15 && $fastSpike <= -9) {
+                } elseif ($niftyLtp < $sampleMean && $trendMove <= -15 && $fastSpike <= -9) {
                     $signal = 'PE';
                 }
 
                 if ($signal) {
-                    echo "[{$currentTime}] ⚡ 1s MOMENTUM SIGNAL: NIFTY {$signal} | Nifty: {$niftyLtp} (VWAP: {$intradayVwap} | 20s Spike: {$fastSpike} pts)\n";
+                    echo "[{$currentTime}] ⚡ 1s MOMENTUM SIGNAL: NIFTY {$signal} | Nifty: {$niftyLtp} (Sample mean: {$sampleMean} | 20s Spike: {$fastSpike} pts)\n";
                     try {
                         $opt = $api->getBudgetNiftyOption($niftyLtp, $signal, $maxBudget);
                         if ($opt) {
@@ -199,13 +202,13 @@ while (true) {
 
             if (!$config['paper_trade'] && $activePosition['sl_order_id']) {
                 if ($api->getOrderStatus($activePosition['sl_order_id']) === 'complete') {
-                    $exitPrice  = $activePosition['sl'];
+                    $exitPrice  = $optLtp;
                     $exitReason = "🛑 Live SL-M Executed on Exchange @ ₹{$exitPrice}";
                 }
             }
 
             if (!$exitReason && $optLtp <= $activePosition['sl']) {
-                $exitPrice  = $activePosition['sl'];
+                $exitPrice  = $optLtp;
                 $exitReason = ($exitPrice >= $activePosition['entry'])
                     ? "💰 Profit-Lock Trailing SL Hit @ ₹{$exitPrice}"
                     : "🛑 Initial Stop-Loss Hit @ ₹{$exitPrice}";

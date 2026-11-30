@@ -1,9 +1,9 @@
 <?php
 // bot.php - Intraday Equity ORB Bot (5x MIS Leverage, 12:13 PM Handoff & 03:30 PM Final Stop)
 date_default_timezone_set('Asia/Kolkata');
-require_once 'KotakNeoAPI.php';
+require_once __DIR__ . '/KotakNeoAPI.php';
 
-$config = require 'config.php';
+$config = require __DIR__ . '/config.php';
 $api = new KotakNeoAPI($config);
 
 function getBotTradesCountToday($config, $botName)
@@ -264,7 +264,7 @@ while (true) {
             if (!$config['paper_trade'] && $data['sl_order_id']) {
                 $slStatus = $api->getOrderStatus($data['sl_order_id']);
                 if ($slStatus === 'complete') {
-                    $resPnl = $api->recordTradePnL('EQUITY_BOT', $symbol, 'nse_cm', $data['qty'], $data['entry'], $data['sl']);
+                    $resPnl = $api->recordTradePnL('EQUITY_BOT', $symbol, 'nse_cm', $data['qty'], $data['entry'], $ltp);
                     echo "\n[{$currentTime}] 🛑 LIVE SL EXECUTED on {$symbol} @ ₹{$data['sl']} | Net P&L: ₹{$resPnl['net']}\n";
                     $data['closed'] = true;
                     continue;
@@ -272,7 +272,7 @@ while (true) {
             }
 
             if ($config['paper_trade'] && $ltp <= $data['sl']) {
-                $resPnl = $api->recordTradePnL('EQUITY_BOT', $symbol, 'nse_cm', $data['qty'], $data['entry'], $data['sl']);
+                $resPnl = $api->recordTradePnL('EQUITY_BOT', $symbol, 'nse_cm', $data['qty'], $data['entry'], $ltp);
                 $tag = ($resPnl['net'] >= 0) ? '💰 PROFIT LOCKED (TSL HIT)' : '🛑 INITIAL SL HIT';
                 echo "\n[{$currentTime}] {$tag} on {$symbol} @ ₹{$data['sl']} | Gross: ₹{$resPnl['gross']} | Net: ₹{$resPnl['net']}\n";
                 $data['closed'] = true;

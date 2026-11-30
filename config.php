@@ -60,7 +60,7 @@ return [
     'eng_max_exposure_pct' => 0.5,     // capital ka max itna % open option premium me
     'eng_premium_budget'   => 8500,    // ek trade me max premium cost (1 lot)
     'eng_risk_per_trade'   => 1000,    // Rs: SL hit hone par max loss per trade. DHYAN: Nifty 1 lot (65) me realistic stop (10-25% premium)
-                                       // ~Rs800-1500 risk deta he; isse kam rakhoge to stop itna tight hoga ki noise se hit hoga (backtest me dikha).
+    // ~Rs800-1500 risk deta he; isse kam rakhoge to stop itna tight hoga ki noise se hit hoga (backtest me dikha).
     'eng_max_lots'         => 1,
     'eng_max_trades_session' => 3,
     'eng_max_consecutive_losses' => 2,

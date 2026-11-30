@@ -1,9 +1,9 @@
 <?php
 // stock_options_bot.php - F&O Stock Options Breakout Scalper (12:13 PM Handoff & 03:30 PM Final Stop)
 date_default_timezone_set('Asia/Kolkata');
-require_once 'KotakNeoAPI.php';
+require_once __DIR__ . '/KotakNeoAPI.php';
 
-$config = require 'config.php';
+$config = require __DIR__ . '/config.php';
 $api = new KotakNeoAPI($config);
 
 function getStkOptTradesCountToday($config, $botName)
@@ -153,13 +153,13 @@ while (true) {
 
             if (!$config['paper_trade'] && $activePos['sl_order_id']) {
                 if ($api->getOrderStatus($activePos['sl_order_id']) === 'complete') {
-                    $exitPrice  = $activePos['sl'];
+                    $exitPrice  = $optLtp;
                     $exitReason = "🛑 Live SL-M Executed @ ₹{$exitPrice}";
                 }
             }
 
             if (!$exitReason && $optLtp <= $activePos['sl']) {
-                $exitPrice  = $activePos['sl'];
+                $exitPrice  = $optLtp;
                 $exitReason = ($exitPrice >= $activePos['entry'])
                     ? "💰 Profit-Lock TSL Hit @ ₹{$exitPrice}"
                     : "🛑 Initial SL Hit @ ₹{$exitPrice}";
