@@ -1,6 +1,6 @@
 <?php
-require __DIR__ . '/../bootstrap.php';
-$cfg = loadConfig(false);
+require __DIR__ . '/test_config.php';
+$cfg = testConfig();
 $ref = json_decode(file_get_contents(__DIR__ . '/greeks_ref.json'), true);
 $bad = 0;
 foreach ($ref as $c) {
@@ -15,9 +15,12 @@ $F = 24000; $K = 24100; $T = 0.02; $r = 0.065; $s = 0.15;
 $C = OptionGreeksEngine::price($F, $K, $T, $r, $s, true); $P = OptionGreeksEngine::price($F, $K, $T, $r, $s, false);
 $par = abs(($C - $P) - exp(-$r * $T) * ($F - $K));
 echo "put-call parity error: " . sprintf('%.2e', $par) . "\n"; if ($par > 1e-6) $bad++;
-// invalid input => null
-var_dump(OptionGreeksEngine::greeks(0.01, 24000, 24000, 0.02, 0.065, true) === null ? 'null (price below intrinsic -> ok)' : 'unexpected');
-var_dump(OptionGreeksEngine::greeks(100, 24000, 24000, 0.0, 0.065, true) === null ? 'null (T=0 -> ok)' : 'unexpected');
+// Invalid inputs must cause a test failure if they return Greeks.
+$belowIntrinsic = OptionGreeksEngine::greeks(0.01, 24100, 24000, 0.02, 0.065, true) === null;
+$atExpiry = OptionGreeksEngine::greeks(100, 24000, 24000, 0.0, 0.065, true) === null;
+echo ($belowIntrinsic ? 'PASS' : 'FAIL') . " rejects a price below intrinsic\n";
+echo ($atExpiry ? 'PASS' : 'FAIL') . " rejects T=0\n";
+$bad += (int)!$belowIntrinsic + (int)!$atExpiry;
 
 // P&L: charges, breakeven
 $pnl = new PnLCalculator($cfg, false);

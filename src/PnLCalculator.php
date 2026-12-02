@@ -14,7 +14,7 @@ class PnLCalculator
         $this->persist = $persist;
     }
 
-    public function charges(float $buyVal, float $sellVal, string $exchange = 'NSE', string $kind = 'opt'): float
+    public function charges(float $buyVal, float $sellVal, string $exchange = 'NSE', string $kind = 'opt', ?int $ts = null): float
     {
         $c = $this->ch;
         if ($kind === 'eq') {
@@ -23,7 +23,9 @@ class PnLCalculator
             $txn = ($buyVal + $sellVal) * $c['txn_eq'];
         } else {
             $brk = $c['brokerage_flat'] * 2;
-            $stt = $sellVal * $c['stt_opt_sell'];
+            $sttRate = $ts !== null && date('Y-m-d', $ts) < '2026-04-01'
+                ? ($c['stt_opt_sell_pre_apr_2026'] ?? $c['stt_opt_sell']) : $c['stt_opt_sell'];
+            $stt = $sellVal * $sttRate;
             $txn = ($buyVal + $sellVal) * ($c['txn_opt_' . $exchange] ?? $c['txn_opt_NSE']);
         }
         $sebi = ($buyVal + $sellVal) * $c['sebi'];
@@ -54,7 +56,7 @@ class PnLCalculator
     public function record(array $t): array
     {
         $gross = round(($t['exit'] - $t['entry']) * $t['qty'], 2);
-        $ch = $this->charges($t['entry'] * $t['qty'], $t['exit'] * $t['qty'], $t['exchange'] ?? 'NSE', 'opt');
+        $ch = $this->charges($t['entry'] * $t['qty'], $t['exit'] * $t['qty'], $t['exchange'] ?? 'NSE', 'opt', $t['ts'] ?? null);
         $net = round($gross - $ch, 2);
         $res = ['gross' => $gross, 'charges' => $ch, 'net' => $net];
         if (!$this->persist) {
@@ -64,24 +66,26 @@ class PnLCalculator
         }
 
         $f = $this->ledgerFile($t['ts'] ?? null);
-        $fp = fopen($f, 'c+');
-        if ($fp && flock($fp, LOCK_EX)) {
-            $raw = stream_get_contents($fp);
-            $d = $raw ? json_decode($raw, true) : null;
-            if (!is_array($d)) $d = ['net_pnl' => 0.0, 'gross_pnl' => 0.0, 'charges' => 0.0, 'trades' => []];
+        $fp = @fopen($f . '.lock', 'c');
+        if ($fp === false || !flock($fp, LOCK_EX)) throw new RuntimeException('Cannot lock daily ledger.');
+        try {
+            $d = $this->readLedger($t['ts'] ?? null);
+            foreach ($d['trades'] as $old) {
+                if (isset($t['trade_id']) && ($old['trade_id'] ?? null) === $t['trade_id']) {
+                    return array_intersect_key($old, $res);
+                }
+            }
             $d['gross_pnl'] = round(($d['gross_pnl'] ?? 0) + $gross, 2);
             $d['charges'] = round(($d['charges'] ?? 0) + $ch, 2);
-            $d['net_pnl'] = round(($d['net_pnl'] ?? 0) + $net, 2);
+            $d['net_pnl'] = round($d['net_pnl'] + $net, 2);
             $d['trades'][] = [
+                'trade_id' => $t['trade_id'] ?? null, 'ts' => $t['ts'] ?? time(),
                 'time' => date('H:i:s', $t['ts'] ?? time()), 'bot' => $t['bot'] ?? 'ENGINE', 'symbol' => $t['symbol'],
                 'segment' => $t['segment'] ?? 'nse_fo', 'qty' => $t['qty'], 'entry' => $t['entry'], 'exit' => $t['exit'],
                 'gross' => $gross, 'charges' => $ch, 'net' => $net, 'source' => $t['source'] ?? 'estimated', 'reason' => $t['reason'] ?? '',
             ];
-            ftruncate($fp, 0);
-            rewind($fp);
-            fwrite($fp, json_encode($d, JSON_PRETTY_PRINT));
-            fflush($fp);
-            flock($fp, LOCK_UN);
+            atomicWrite($f, json_encode($d, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+        } finally {
             fclose($fp);
         }
         return $res;
@@ -90,9 +94,22 @@ class PnLCalculator
     public function dayNet(?int $ts = null): float
     {
         if (!$this->persist) return (float)($this->mem[date('Y-m-d', $ts ?? time())] ?? 0.0);
+        return (float)$this->readLedger($ts)['net_pnl'];
+    }
+
+    public function readLedger(?int $ts = null): array
+    {
         $f = $this->ledgerFile($ts);
-        if (!is_file($f)) return 0.0;
+        if (!is_file($f)) return ['net_pnl' => 0.0, 'gross_pnl' => 0.0, 'charges' => 0.0, 'trades' => []];
         $d = json_decode((string)file_get_contents($f), true);
-        return (float)($d['net_pnl'] ?? 0.0);
+        if (!is_array($d) || !is_numeric($d['net_pnl'] ?? null) || !is_array($d['trades'] ?? null)) {
+            throw new RuntimeException('Daily ledger is unreadable or invalid: ' . basename($f));
+        }
+        return $d;
+    }
+
+    public static function tradeId(array $position): string
+    {
+        return 'ENGINE|' . $position['segment'] . '|' . $position['symbol'] . '|' . $position['entry_ts'];
     }
 }

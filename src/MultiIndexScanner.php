@@ -8,6 +8,7 @@ class MultiIndexScanner
         foreach ($names as $name) {
             if (!$md->has($name)) continue;
             $s = $md->idx[$name];
+            if ($ts !== null && ($s['quote_ts'] === null || abs($ts - $s['quote_ts']) > $cfg['quote_max_age_sec'])) continue;
             $orb = $md->orb($name);
             $m = MomentumEngine::compute($cfg, $md->candles($name), $md->vwap($name), [
                 'orb_high' => $orb['high'] ?? null, 'orb_low' => $orb['low'] ?? null, 'pdh' => $s['pdh'], 'pdl' => $s['pdl'],
@@ -59,7 +60,7 @@ class MultiIndexScanner
                 : ['regime ' . $r['regime']['regime'] . ' tradeable nahi'];
         }
         unset($r);
-        usort($rows, fn($a, $b) => $b['score'] <=> $a['score']);
+        usort($rows, fn($a, $b) => ($b['eligible'] <=> $a['eligible']) ?: ($b['score'] <=> $a['score']));
         return $rows;
     }
 }

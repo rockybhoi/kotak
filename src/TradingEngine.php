@@ -30,6 +30,9 @@ class TradingEngine
         if (isset($this->skipSeen[$key]) && $ts - $this->skipSeen[$key] < 600) return;
         $this->skipSeen[$key] = $ts;
         $this->log->decision('skip', $rec, $ts);
+        if (str_contains($rec['WHY_SKIP'] ?? '', 'daily loss limit')) {
+            $this->log->alert($rec['WHY_SKIP'], true);
+        }
     }
 
     public function position(): ?array
@@ -44,12 +47,19 @@ class TradingEngine
         return $t;
     }
 
+    public function positionMark(): ?array
+    {
+        return $this->position() !== null ? $this->monitor->mark : null;
+    }
+
     public function forceExit(string $reason, int $ts): ?array
     {
         $pos = $this->position();
         if (!$pos) return null;
         $q = $this->access->optionQuote($pos['index'], $pos, $ts);
-        $t = $this->monitor->close($pos, $q['ltp'] ?? $pos['entry'], $q['bid'] ?? null, $reason, $ts);
+        if ($q === null || ($q['ltp'] ?? 0) <= 0 ||
+            (($this->cfg['eng_require_book_fill'] ?? false) && (($q['bid_qty'] ?? 0) < $pos['qty'] || QuoteParser::spreadPct($q) === null))) return null;
+        $t = $this->monitor->close($pos, $q['ltp'], $q['bid'] ?? null, $reason, $ts);
         if ($t) $this->trades[] = $t;
         return $t;
     }
@@ -83,7 +93,7 @@ class TradingEngine
 
         if ($this->position() !== null) return; // position khuli he: monitor sambhalta he
         if (!$top['eligible']) {
-            $this->skip($ts, ['WHY_SKIP' => 'koi eligible index nahi: ' . $top['index'] . ' - ' . $top['reasons'][0]], $ts);
+            $this->skip($ts, ['WHY_SKIP' => 'koi eligible index nahi: ' . $top['index'] . ' - ' . $top['reasons'][0]]);
             return;
         }
         [$ok, $why] = $this->risk->canEnter($ts, $this->openExposure());
@@ -102,8 +112,17 @@ class TradingEngine
             $this->skip($ts, ['WHY_SKIP' => 'strike selection: ' . ($sel['reason'] ?? ''), 'index' => $top['index'], 'rejected' => array_slice($rej, 0, 12)]);
             return;
         }
-        $slDist = PositionSizingEngine::stopDistance($this->cfg, $best['ltp'], $best['greeks']['delta'], $top['m']['atr']);
-        $size = PositionSizingEngine::size($this->cfg, $best['ltp'], $slDist, (int)$best['lot'], $this->cfg['total_capital'], $this->openExposure());
+        $tick = $best['tick'] ?? 0.05;
+        $entry = roundToTick(($best['ask'] ?? $best['ltp']) * (1 + $this->cfg['eng_paper_slippage_pct'] / 100), $tick);
+        $slDist = PositionSizingEngine::stopDistance($this->cfg, $entry, $best['greeks']['delta'], $top['m']['atr']);
+        $stop = roundToTick(max($tick, $entry - $slDist), $tick);
+        $stopFill = roundToTick(max($tick, $stop * (1 - $this->cfg['eng_paper_slippage_pct'] / 100)), $tick);
+        $capital = max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
+        $size = PositionSizingEngine::size($this->cfg, $entry, $entry - $stopFill, (int)$best['lot'], $capital, $this->openExposure(), $this->pnl, $ex, $stopFill, $ts);
+        if (($this->cfg['eng_require_book_fill'] ?? false) && (($best['ask_qty'] ?? 0) < $size['qty'] || ($best['bid_qty'] ?? 0) < $size['qty'])) {
+            $this->skip($ts, ['WHY_SKIP' => 'insufficient top-of-book quantity', 'index' => $top['index']]);
+            return;
+        }
         $ev = EntrySignalEngine::evaluate($this->cfg, $top, $best, $size, $slDist);
         $checks = array_map(fn($c) => ['pass' => $c['pass'], 'avail' => $c['avail'], 'note' => $c['note']], $ev['checks']);
         if (!$ev['go']) {
@@ -127,7 +146,8 @@ class TradingEngine
         }
         $entry = $fill['price'];
         $qty = $fill['qty'];
-        $sl = roundToTick(max(0.05, $entry - $slDist));
+        $tick = $best['tick'] ?? 0.05;
+        $sl = roundToTick(max($tick, $entry - $slDist), $tick);
         $dir = $top['regime']['direction'];
         $m = $top['m'];
         $sw = $dir > 0 ? $m['swing_low'] : $m['swing_high'];
@@ -138,9 +158,9 @@ class TradingEngine
         $st = $this->exec->placeStop($best, $qty, $sl, $seg);
         $pos = [
             'index' => $top['index'], 'symbol' => $best['symbol'], 'token' => $best['token'], 'strike' => $best['strike'], 'type' => $best['type'],
-            'expiry' => $best['expiry'], 'lot' => $best['lot'], 'qty' => $qty, 'entry' => $entry, 'sl' => $sl, 'sl0' => $sl, 'risk_unit' => $slDist,
+            'tick' => $tick, 'expiry' => $best['expiry'], 'lot' => $best['lot'], 'qty' => $qty, 'entry' => $entry, 'sl' => $sl, 'sl0' => $sl, 'risk_unit' => $slDist,
             'peak' => $entry, 'delta' => $best['greeks']['delta'], 'dir' => $dir, 'atr_u' => $m['atr'], 'move_u' => $M, 'entry_ts' => $ts, 'exchange' => $this->access->exchange($top['index']),
-            'segment' => $seg, 'activated' => false, 'und_inval' => $inval, 'target' => roundToTick($entry + $this->cfg['eng_target_r'] * $slDist),
+            'segment' => $seg, 'activated' => false, 'und_inval' => $inval, 'target' => roundToTick($entry + $this->cfg['eng_target_r'] * $slDist, $tick),
             'sl_order_id' => $st['order_id'] ?? null, 'regime' => $top['regime']['regime'], 'confidence' => $ev['confidence'], 'fill_estimated' => !empty($fill['estimated']),
         ];
         $this->risk->onEntry($pos);
@@ -148,7 +168,7 @@ class TradingEngine
             'WHY_TRADE' => $top['regime']['regime'] . ' / ' . $top['reasons'][0], 'WHY_THIS_INDEX' => $top['index'] . ' score ' . round($top['score'], 3) . ' (best of ' . count($this->names) . ')',
             'WHY_THIS_STRIKE' => $best['symbol'] . ' delta ' . round($best['greeks']['delta'], 2) . ' iv ' . round($best['greeks']['iv'] * 100, 1) . '% theta/min ' . round($best['greeks']['theta_min'], 3) . ' exp_net ' . round($best['exp']['net'], 2) . ($best['expiry_day'] ? ' [expiry day]' : ''),
             'WHY_THIS_ENTRY' => 'confidence ' . $ev['confidence'] . ' (uncalibrated) rr ' . $ev['rr'], 'checks' => $checks,
-            'entry' => $entry, 'qty' => $qty, 'sl' => $sl, 'target' => $pos['target'], 'risk_rs' => round($slDist * $qty, 2), 'cost' => round($entry * $qty, 2),
+            'entry' => $entry, 'qty' => $qty, 'sl' => $sl, 'target' => $pos['target'], 'risk_rs' => $size['risk_rs'], 'cost' => round($entry * $qty, 2),
             'fill_estimated' => !empty($fill['estimated']), 'partial' => !empty($fill['partial']),
         ], $ts);
         $this->log->notify("🚀 <b>ENTRY</b> {$best['symbol']}\nIndex {$top['index']} | " . Telegram::esc($top['regime']['regime']) . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nRisk ₹" . round($slDist * $qty) . " | Confidence {$ev['confidence']}", false);

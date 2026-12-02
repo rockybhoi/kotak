@@ -1,36 +1,155 @@
-# Kotak Adaptive Options Engine (v3) - quick guide
+# Kotak Neo adaptive options engine
 
-## Kya naya he
-| File | Kaam |
-|---|---|
-| `engine.php` | Adaptive multi-index options **buying** engine (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX). Paper default. |
-| `recorder.php` | Har minute index candle + option chain record -> `data/snapshots/*.jsonl` (backtest ka data) |
-| `backtest.php` | Recorded data par replay: costs+slippage, IN/OUT-of-sample, folds, regime/index/hour breakdown, confidence calibration |
-| `telegram_bot.php` | /status /pnl /positions /why /pause /resume /kill /unkill |
-| `src/*.php` | MarketData, Indicators, MomentumEngine, MarketRegimeDetector, MultiIndexScanner, OptionGreeksEngine, StrikeSelectionEngine, EntrySignalEngine, PositionSizingEngine, RiskManagementEngine, OrderExecutionService, ProfitProtectionEngine, TradeMonitor, PnLCalculator, TradingLogger, InstrumentMasterService, DataRecorder, BacktestingEngine |
-| `KotakNeoAPI.php` | Patched: shared-session login (4 bots, 1 TOTP login), throttle+retry (body-level "too many request"), `getQuotes/getOrderBook/getOrderDetail`, `modifyOrder` side/price, kill-switch aware `isDailyLossLimitHit`, `sendDailySummaryTelegram` |
-| `config.php` | Secrets env/secrets.php se. Saare engine thresholds `eng_*` (defaults, validated nahi) |
+## Paper trading on GitHub Actions
 
-Purane bots (`bot.php`, `hero_zero_bot.php`, `stock_options_bot.php`) **unchanged**; `options_bot.php` ki jagah `engine.php`.
+The workflow is `.github/workflows/main.yml` (**Kotak paper trading**). After deployment to the default `main` branch and one-time setup, GitHub-hosted Linux runners run the paper system while your PC is off. Pull requests and pushes run the offline checks. Market sessions run from the schedule or from a manual dispatch on `main`. Stop any Windows instance before using the cloud runner with the same account or Telegram bot. The local process lock protects each runner, and Actions concurrency keeps one active cloud workflow. A new run does not cancel the active one.
 
-## Setup
-1. Kotak se **naye** token/MPIN/TOTP banao (purane leak ho chuke hain).
-2. Local: `secrets.php` banao (gitignored). Actions: Secrets `KOTAK_ACCESS_TOKEN, KOTAK_MOBILE, KOTAK_UCC, KOTAK_MPIN, KOTAK_TOTP_SECRET, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID`.
-3. Telegram: @BotFather -> /newbot -> token. Apne bot ko message bhejo, phir `https://api.telegram.org/bot<TOKEN>/getUpdates` se `chat.id` lo.
-4. `sh tests/run_all.sh` (PHP CLI chahiye) - sab PASS hona chahiye.
-5. Paper mode me `start_all_bots.bat` ya Actions.
+| Event | Asia/Kolkata | UTC |
+| --- | --- | --- |
+| Weekday schedule | 09:07 | 03:37 |
+| Morning checkpoint | 12:03 | 06:33 |
+| Afternoon cutoff and summary | 15:30 | 10:00 |
 
-## Pehle 3-4 hafte kya karna he
-1. Recorder roz chalne do. `data/field_probe.json` kholo: dekho Kotak quotes me **volume / OI / bid-ask** aa rahe hain ya nahi (engine unavailable fields ko fabricate nahi karta; live ke liye bid/ask zaroori he).
-2. Kam se kam ~20-30 trading days ka data aane ke baad: `php backtest.php` -> OOS verdict dekho.
-3. Thresholds (`eng_*`) sirf in-sample se tune karo, OOS par ek baar verify.
-4. Phir bhi 4+ hafte paper-forward. Tab hi live socho: `paper_trade=false` + `data/LIVE_ARMED` file (text: `I_UNDERSTAND_REAL_MONEY`).
+Each market job has a 220-minute limit. The afternoon job starts after the morning checkpoint is available and can resume an open paper position from it. Each runner authenticates for its own phase. The engine, recorder, and Telegram handler share that authentication and market-data process on the runner. Expect a monitoring and recording gap during the handoff. GitHub can delay or drop schedules, and a run queued into another IST day skips. A same-day run that first starts after 12:03 may still run the afternoon phase if prior state is safe. New afternoon starts stop at 15:27. Exchange holidays and calendar coverage are checked before broker login. The checked-in calendar covers December 2026. Verify and update it before January. [GitHub job limits](https://docs.github.com/en/actions/reference/limits) and [Scheduled workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
-## Known limits
-- Index spot ki jagah **nearest index future** proxy hota he (exact spot symbol names guess nahi kiye).
-- Backtest 1-minute resolution par: intrabar SL/target ka path nahi pata.
-- Charges rates `config['charges']` me **verify karo** (STT etc. badalte rehte hain).
-- Greeks Black-76 (futures forward) se calculate hote hain (Kotak Greeks nahi deta, ya hame nahi pata).
-- Confidence score probability **nahi** he (uncalibrated). `backtest.php` ka calibration table dekho.
-- Live order-book field names (`ordSt, fldQty, avgPrc, rejRsn`) paper me test nahi ho sakte: pehle live din bahut chhote size par.
-- GitHub Actions par static IP nahi hota; live ke liye VPS (static IP) behtar.
+### One-time repository setup
+
+1. Merge the tested changes to the default `main` branch. Confirm there are no older bot workflows or active legacy jobs.
+2. In **Settings / Secrets and variables / Actions / Secrets**, set `KOTAK_ACCESS_TOKEN`, `KOTAK_MOBILE`, `KOTAK_UCC`, `KOTAK_MPIN`, `KOTAK_TOTP_SECRET`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_CHAT_ID`. Rotate any exposed credentials first. The Telegram chat must be private.
+3. Add `KOTAK_PAPER_STATE_KEY` as a separate Actions secret. Generate 32 random bytes and Base64-encode them once. For example, on your PC, `php -r 'echo base64_encode(random_bytes(32));' | Set-Clipboard` copies a new key. Save the key in your password manager before pasting it into GitHub, then clear the clipboard. Restrict who can modify workflow code or read the key.
+4. In **Variables**, set `KOTAK_PAPER_STATE_START_DATE` to the intended first regular trading day in IST, as `YYYY-MM-DD`. Only that date can start with empty cloud state. If its run is missed entirely, review Actions and set the variable to the next intended trading day before starting. Keep the date unchanged after the first successful start.
+5. In **Actions / Kotak paper trading / Run workflow**, choose `main` and `preflight`. This tests PHP, configured credentials, the checkpoint key, TLS CA settings, paper mode, and local state without contacting Kotak or Telegram. On the first trading day, use `run` for a manual market-hours start if the schedule has not started. The automated schedule takes over on subsequent covered weekdays. An already completed phase is skipped.
+
+### Monitoring and safe shutdown
+
+- The Actions run shows phase status and preflight failures. Use Telegram `/status` for market data and position status, and `/pnl` for realized daily P&L and charges. The afternoon job sends the final summary. Logs, account activity, and P&L stay out of the GitHub console.
+- Use `/kill` to block entries while the process attempts a paper exit. Use `/shutdown` to stop today's cloud process and prevent the next phase or a same-day rerun. It attempts an exit with fresh executable data. Wait for **Save encrypted session checkpoint** to succeed in Actions. A saved unresolved position still requires review.
+- To stop future schedules, disable **Kotak paper trading** in the Actions tab after today's checkpoint is saved. GitHub's **Cancel workflow** can forcibly end a process before it saves. If a start marker has no matching checkpoint, later sessions block until an operator investigates. [GitHub cancellation behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+
+### Checkpoints, logs, and backtests
+
+Each started phase publishes a small marker before the engine runs and an authenticated encrypted checkpoint after the engine returns. Checkpoints contain the paper position and risk counters, daily ledger, Telegram control flags and offset, snapshots, and operational logs. The allowlist excludes credentials, session files, and instrument caches. The morning state is restored by the afternoon runner, and the latest usable state is restored on the next trading day. An interrupted runner can lose changes since the previous checkpoint. The unresolved marker prevents fallback to an older position. A same-day engine error checkpoint is retained for diagnosis and blocks another phase that day. An older unresolved position is rejected by engine preflight.
+
+Anyone with repository read access may download artifacts. The paper files are uploaded as AES-256-GCM ciphertext. Keep the key outside the repository and do not delete start markers or change the start date to bypass recovery. Keep offline copies of checkpoints needed for long-term backtesting. Actions artifacts expire under repository retention settings, and old data is kept in dated artifacts. Public repositories can have schedules disabled after 60 days of inactivity. Check private-repository minute and storage quotas before enabling a roughly six-hour daily run. [Artifact downloads](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts) and [Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
+
+In the completed run, download and unzip the `kotak-paper-v1-state-...-afternoon-...` artifact for the combined day. On a morning-only day use that morning's state artifact. Replace the identity in the command with the exact artifact name. Use a fresh local destination and enter the saved key at the hidden prompt.
+
+```powershell
+$keyInput = Read-Host 'Checkpoint key' -AsSecureString
+$env:KOTAK_PAPER_STATE_KEY = [System.Net.NetworkCredential]::new('', $keyInput).Password
+try {
+    $exportDir = Join-Path $env:TEMP ('kotak-paper-' + [guid]::NewGuid().ToString('N'))
+    php .github/scripts/paper_actions.php unpack .\checkpoint.bin 'EXACT_ARTIFACT_NAME' $exportDir
+} finally {
+    Remove-Item Env:KOTAK_PAPER_STATE_KEY
+}
+```
+
+The exported `logs/daily_ledger_YYYY-MM-DD.json` contains daily P&L. Export multiple completed days to a private directory and run `php backtest.php --dir=PATH_TO_SNAPSHOTS`. Each export uses a fresh destination. Copy the extracted `data/snapshots` files into one private directory for the backtest.
+
+**Paper only.** Kotak documents static IP validation for place, modify, and cancel order APIs from 1 April 2026. The order session must be created from the whitelisted IP. Kotak lists login and data APIs as exempt from order IP validation. Standard hosted runners use dynamic shared egress. Real-money execution remains disabled, and authenticated hosted market-data access still needs a paper smoke test with the configured account. [Kotak static IP and Algo ID requirements](https://www.kotakneo.com/platform/kotak-neo-trade-api/static-ip-details/) and [GitHub runner networking](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+## Start and stop on Windows
+
+Run these commands from PowerShell in the project folder.
+
+```powershell
+Set-Location C:\wamp64\www\kotak
+.\start_all_bots.bat --check
+.\start_all_bots.bat
+```
+
+The batch file runs one foreground PHP process. It authenticates once for the adaptive paper engine and the market data recorder, then refreshes the session when needed. Telegram monitoring starts if both Telegram settings are configured. The process holds local instance locks, shares market data, writes a health heartbeat, and ends at 15:30 Asia/Kolkata. The application uses a conservative 15:30 cutoff even when the exchange continues trading.
+
+Use this command from a second PowerShell window in the project folder.
+
+```powershell
+.\start_all_bots.bat --stop
+```
+
+Wait for the original console to report that the system stopped. The stop request is tied to the active run. Ctrl+C in the original console also requests shutdown. Shutdown attempts to close an open paper position with fresh executable data. If that fails, the position stays in the state file and the console reports that it needs review. An unresolved position from an earlier session blocks later startup.
+
+Use the master batch file by itself. The older launchers and direct commands for `bot.php`, `options_bot.php`, `hero_zero_bot.php`, `stock_options_bot.php`, `recorder.php`, and `telegram_bot.php` are for isolated use. The legacy trading strategies default to disabled. GitHub Actions runs the offline test suite and hosts the scheduled paper system after configuration.
+
+## Configuration
+
+- Use PHP CLI 8.1 or later with cURL, OpenSSL, mbstring, and zlib. Put PHP on PATH or set `$env:PHP_EXE` to its full path. Use `php --ini` to find the active CLI configuration. On this WAMP installation both `curl.cainfo` and `openssl.cafile` point to `C:/wamp64/cacert.pem`. TLS peer and hostname checks are enabled.
+- Rotate all previously exposed credentials before starting. Use `KOTAK_ACCESS_TOKEN`, `KOTAK_MOBILE`, `KOTAK_UCC`, `KOTAK_MPIN`, and `KOTAK_TOTP_SECRET` or the equivalent string values in gitignored `secrets.php`. See the key mapping at the top of `config.php`. Enable Telegram with `TELEGRAM_BOT_TOKEN` and a numeric private `TELEGRAM_CHAT_ID`. Keep the bot token out of URLs you paste into browsers, commands, or logs.
+- `--check` validates the local paper configuration, CA files, credentials format, locks, and paper ledger/state. The check uses no broker or Telegram requests. The first authenticated check should use rotated credentials during a regular session.
+- The regular-session calendar in `config.php` covers December 2026. It skips weekends and December 25. Update and verify the exchange calendars before extending the date range. Special sessions are excluded. The engine uses option expiries from the instrument master, not weekday arithmetic. [NSE holidays](https://www.nseindia.com/resources/exchange-communication-holidays) · [BSE holiday notice 20251212-8](https://www.bseindia.com/markets/MarketInfo/DispNewNoticesCirculars.aspx?page=20251212-8) · [NSE derivatives specifications](https://www.nseindia.com/static/products-services/equity-derivatives-contract-specifications) · [BSE expiry notice](https://nsearchives.nseindia.com/corporate/BSE1_17062025160524_NSEintimation.pdf)
+- The application runs from the command line. The root Apache `.htaccess` denies HTTP access when Apache applies overrides. Verify deployment access and Windows file permissions for the account running PHP.
+
+## Monitor and use the emergency controls
+
+| Where | What to check |
+| --- | --- |
+| Console and `logs/engine_YYYY-MM-DD.log` | Startup, authentication, indices, quote health, and failures |
+| `data/health.json` | Heartbeat timestamp, status, and estimated open-position mark when available |
+| `logs/decisions_YYYY-MM-DD.jsonl` | Scan results, reasons, entries, stop movement, and exits |
+| `logs/daily_ledger_YYYY-MM-DD.json` | Realized gross P&L, estimated charges, and net P&L |
+| `data/engine_state.json` | Position and same-day risk counters |
+| `data/snapshots/` | Market snapshots for backtesting |
+| `data/field_probe.json` | Fields observed in a broker quote |
+
+Telegram supports `/status`, `/pnl`, `/positions`, and `/why`. `/pause` stops new entries while the system manages the open position. `/resume` clears pause. `/kill` blocks entries and requests a paper exit when price and depth are usable. `/unkill` clears that switch. The polling process checks the private chat ID and persists its update offset. Telegram delivery is best effort.
+
+When Telegram is unavailable, create the local kill switch from PowerShell.
+
+```powershell
+New-Item -ItemType File -Path .\data\KILL -Force
+```
+
+Check the console or ledger for exit confirmation. The existence of the flag means entries are blocked. Clear it with `/unkill` or `Remove-Item -LiteralPath .\data\KILL` after reviewing state. Shutdown is a separate operation.
+
+## Tests and backtesting
+
+Run the offline tests in Git Bash or another shell with PHP available.
+
+```sh
+sh tests/run_all.sh
+```
+
+From PowerShell, use the following commands if Git for Windows is installed at its default location.
+
+```powershell
+& 'C:\Program Files\Git\bin\bash.exe' tests/run_all.sh
+php backtest.php
+php backtest.php --from=2026-12-02 --to=2026-12-31
+```
+
+The runner lints PHP files and returns a failure code when a test fails. Test fixtures use dummy credentials and the runner disables PHP network functions. `test_connection.php` is a separate authenticated, read-only diagnostic that uses configured index instruments. Run it only with the main process stopped and rotated credentials. `test_hz.php` and `test_mcx.php` are legacy diagnostics.
+
+Backtests report trade count, win rate, average wins/losses, net P&L after modelled costs, profit factor, expectancy, drawdown, maximum loss streak, and breakdowns by index, market regime, hour, and expiry day. They show a chronological sample split and fixed chronological folds. Walk-forward training and parameter selection are manual work. One-minute snapshots cannot establish the intrabar stop/target sequence, execution queue, or partial fills. Missing position quotes leave exits unresolved and the report flags that incomplete result. Verify the broker plan and exchange rates before relying on costs. The current option-sale STT assumption is 0.15% from 1 April 2026. [NSE STT circular](https://nsearchives.nseindia.com/content/circulars/FATAX73524.pdf)
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| PHP or certificate preflight fails | Run `php --ini`, verify the CLI extensions and both CA settings, and check that the CA bundle is readable. |
+| Trading, recorder, or Telegram lock is held | Stop the existing launcher or standalone process. The operating system releases its lock on exit. |
+| Market closed or calendar unavailable | Check the local time in Asia/Kolkata, the configured calendar range, and the exchange calendar. |
+| Authentication or quote requests fail | Check rotated credentials, clock synchronization, and broker connectivity. Check quote timestamps and HTTP status in the engine log. |
+| Position or ledger blocks startup | Preserve the JSON files and check the prior exit in the ledger before changing state. |
+| No paper entries | Check `/why` or the decision log for insufficient warm-up, data freshness, market regime, depth, lot cost, or risk limits. |
+| Backtest reports insufficient data | Record market sessions first. Synthetic fixtures only verify software behaviour. |
+
+## Audit findings
+
+| Area and root cause | Changes and remaining evidence |
+| --- | --- |
+| Multiple batch and CI entry points competed for capital and authentication. | `start_all_bots.bat`, `engine.php`, `bootstrap.php`, the four legacy strategy entry points, and `recorder.php` now enforce single-process ownership on one machine. Daily risk tracking uses one adaptive writer. Simultaneous deployments to separate computers are outside the local lock. |
+| Order mocks used the production constructor with paper mode disabled. The stop-fill test used an undefined variable, and the shell runner hid PHP exits. | `OrderBroker.php` and `MarketDataBroker.php` provide test interfaces. The execution tests verify broker fill price, timestamp, quantity, and persisted P&L using fixtures. The live branch stays unavailable from the production constructor. `tests/run_all.sh` reports each PHP exit code. |
+| A cash watchlist diagnostic did not match V3 config. SENSEX was filtered out by NSE-specific instrument codes. | `test_connection.php` uses `eng_indices`. `InstrumentMasterService.php` handles NSE `FUTIDX/OPTIDX` with the observed expiry epoch and BSE `IF/IO` with Unix expiry. Local 1 December 2026 broker CSVs resolved all five configured indices. Lot and tick came from contract rows. `test_hz.php` and `test_mcx.php` are guarded diagnostics. |
+| Session and quote errors previously led to repeated reauthentication, acceptance of malformed payloads, or reuse of stale data. | `KotakNeoAPI.php` serializes login attempts, validates the returned broker endpoint, paces requests, surfaces HTTP errors, and keeps tokens in process memory. `QuoteParser.php`, `LiveMarketAccess.php`, `MarketDataService.php`, and `MultiIndexScanner.php` gate current quotes and stop a stale or ineligible leader from driving entries. `last_volume` is not cumulative volume according to Kotak. OI and cumulative volume remain unavailable when absent. [Kotak authentication](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/authentication.md) · [Kotak instruments](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/market-data-apis/instruments.md) · [Kotak quotes](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/market-data-apis/quotes.md) |
+| Uncertain acknowledgements or unconfirmed protective stops could lead to another order. | `OrderExecutionService.php` preserves unresolved submissions across restart, requires terminal quantity and price for fills, and blocks another sell while protective cancellation or a prior exit is uncertain. Mock scenarios test the order book fields. Live positions, limits, margins, and multi-order reconciliation remain blockers. The dormant modify payload has an empty `tk`; Kotak documents an instrument token. Exact broker quotas and account-specific access remain unverified. [Kotak order reports](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/order-report-apis.md) · [Kotak order APIs](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/trading-apis.md) · [Kotak limits](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/portfolio-and-funds-apis/limits.md) |
+| Sizing from LTP and a raw stop underestimated entry cost and projected loss. Separate state and ledger writes could double-count an exit after a crash. | `TradingEngine.php`, `StrikeSelectionEngine.php`, `PositionSizingEngine.php`, `ProfitProtectionEngine.php`, `TradeMonitor.php`, `PnLCalculator.php`, and `RiskManagementEngine.php` account for executable depth, modelled slippage, fees, contract tick/lot, and the remaining budget. Paper exits carry a stable trade ID for restart recovery. Stop losses can exceed the modelled risk when price gaps or executable quotes disappear. |
+| Runtime logs could disclose exception arguments and workflows published logs. | `bootstrap.php` and the batch file suppress exception arguments. `TradingLogger.php` masks configured secrets and no longer accumulates operational logs in memory. `.gitignore`, `.htaccess`, and the workflow changes protect local state and stop CI publishing plaintext runtime logs. One JWT-shaped value was found in historical `logs/bot_2026-11-17.log`, added in `4d2eb9d` and removed from the current tree in `96ab5d8`. Rotate the exposed credentials. The pattern scan covered 30 locally reachable commits and does not establish the contents of remote-only references. Git history was preserved. |
+| Replay filled missing quotes from old prices and could close at a truncated file boundary. | `DataRecorder.php`, `ReplayMarketAccess.php`, `BacktestingEngine.php`, and `backtest.php` report missing quotes and unresolved positions, reject duplicate/future candles, and avoid carrying an old option quote into a later fill. |
+
+The strategy can choose BUY CE, BUY PE, or skip. It reads KAMA/ADX, volatility, range and structure, breakout/pullback, relative strength, and premium momentum. The nearest index future is a proxy for spot, so futures basis and rollover can change signals. Black-76 Greeks and implied volatility are calculated from model inputs. Score, ADX, spread, ATR, expected movement, Greeks bands, and holding thresholds are configurable assumptions. A high confidence value does not establish a win probability. Volume and open interest may be missing. Entry decisions require fresh futures and option quotes, a valid expiry, a usable bid/ask, and book depth for the order quantity.
+
+The default paper configuration starts with ₹20,000 capital, one open position, one lot, a ₹8,500 premium budget, a 50% exposure cap, ₹1,000 modelled risk per trade, and a ₹1,500 daily loss limit. It caps entries at three per session and stops new entries after two consecutive losses. The cooldown currently applies after any exit. During market data outages, exit confirmation depends on a fresh executable quote. There is no broker-money reservation in paper mode.
+
+**PAPER NOT READY for unattended operation.** The Windows launcher passed preflight and closed-session checks. The mock process verified duplicate prevention and cooperative shutdown. A market-hours run with rotated credentials is still needed to validate actual authentication, market data, Telegram, and end-of-day behaviour. The workspace had no usable market snapshots for a historical performance assessment.
+
+**LIVE NOT READY.** Any future enablement requires a separate approved change. Required evidence includes broker-verified fund and margin rules, contract and order payload behaviour, durable order/trade/position reconciliation with transaction identity, partial fill and cancel races, unknown-submission and restart recovery, actual account/API limits, venue/contract rules, and out-of-sample and forward paper validation.

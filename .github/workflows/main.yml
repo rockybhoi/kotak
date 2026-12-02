@@ -1,37 +1,138 @@
-name: Nifty Expiry Hero-Zero Bot
+name: Kotak paper trading
 
 on:
+  push:
+  pull_request:
   schedule:
-    # UTC 07:59 = IST 01:29 PM (Har Tuesday ko automatic chalega)
-    - cron: '59 7 * * 2'
-  workflow_dispatch: # Isse aap kabhi bhi "Run workflow" button dabakar manual test kar sakte hain
+    - cron: '37 3 * * 1-5' # 09:07 Asia/Kolkata
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Offline preflight or run the current paper session
+        type: choice
+        default: preflight
+        options:
+          - preflight
+          - run
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'kotak-paper-runtime' || format('kotak-offline-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Kolkata
+  XDEBUG_MODE: 'off'
 
 jobs:
-  run-herozero-bot:
+  tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 120 # 2 ghante tak (1:29 PM se 3:15 PM tak) bot ko zinda rakhega
-
+    timeout-minutes: 8
     steps:
-      - name: Checkout Repository Code
-        uses: actions/checkout@v4
-
-      - name: Setup PHP 8.2 with cURL
-        uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.2'
-          extensions: curl, json, mbstring
+          extensions: curl, mbstring, openssl, zlib, pcntl
+          coverage: none
+      - run: bash -n .github/scripts/paper-session.sh
+      - run: sh tests/run_all.sh
 
-      - name: Run Hero-Zero Bot
-        run: php hero_zero_bot.php
+  morning:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 220
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PAPER_PHASE: morning
+      PAPER_MODE: ${{ inputs.mode || 'run' }}
+      PAPER_EPOCH: ${{ vars.KOTAK_PAPER_STATE_START_DATE }}
+    outputs:
+      checkpoint: ${{ steps.archive.outcome == 'success' && steps.prepare.outputs.state || '' }}
+    steps: &paper_session
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: curl, mbstring, openssl, zlib, pcntl
+          coverage: none
+      - name: Plan session and restore checkpoint
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOTAK_PAPER_STATE_KEY: ${{ secrets.KOTAK_PAPER_STATE_KEY }}
+        run: bash .github/scripts/paper-session.sh prepare
+      - name: Validate paper mode, credentials, TLS and persisted state
+        if: steps.prepare.outputs.start != '' || steps.prepare.outputs.check_only == 'true'
+        env:
+          KOTAK_ACCESS_TOKEN: ${{ secrets.KOTAK_ACCESS_TOKEN }}
+          KOTAK_MOBILE: ${{ secrets.KOTAK_MOBILE }}
+          KOTAK_UCC: ${{ secrets.KOTAK_UCC }}
+          KOTAK_MPIN: ${{ secrets.KOTAK_MPIN }}
+          KOTAK_TOTP_SECRET: ${{ secrets.KOTAK_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash .github/scripts/paper-session.sh check
+      - name: Register session start before launching engine
+        id: marker
+        if: steps.prepare.outputs.start != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.prepare.outputs.start }}
+          path: ${{ runner.temp }}/kotak-paper/start.txt
+          if-no-files-found: error
+      - name: Run adaptive paper system
+        id: engine
+        if: steps.marker.outcome == 'success'
+        env:
+          KOTAK_ACCESS_TOKEN: ${{ secrets.KOTAK_ACCESS_TOKEN }}
+          KOTAK_MOBILE: ${{ secrets.KOTAK_MOBILE }}
+          KOTAK_UCC: ${{ secrets.KOTAK_UCC }}
+          KOTAK_MPIN: ${{ secrets.KOTAK_MPIN }}
+          KOTAK_TOTP_SECRET: ${{ secrets.KOTAK_TOTP_SECRET }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PAPER_DAY: ${{ steps.prepare.outputs.day }}
+          PAPER_UNTIL: ${{ steps.prepare.outputs.until }}
+        run: exec bash .github/scripts/paper-session.sh run
+      - name: Encrypt session checkpoint and logs
+        id: pack
+        if: always() && steps.marker.outcome == 'success'
+        env:
+          KOTAK_PAPER_STATE_KEY: ${{ secrets.KOTAK_PAPER_STATE_KEY }}
+          PAPER_ARCHIVE: ${{ steps.prepare.outputs.state }}
+          PAPER_DAY: ${{ steps.prepare.outputs.day }}
+        run: bash .github/scripts/paper-session.sh checkpoint
+      - name: Save encrypted session checkpoint
+        id: archive
+        if: always() && steps.pack.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.prepare.outputs.state }}
+          path: ${{ runner.temp }}/kotak-paper/checkpoint.bin
+          compression-level: 0
+          if-no-files-found: error
 
-      - name: Save Trade Logs to GitHub
-        if: always()
-        run: |
-          git config --local user.email "bot@github.com"
-          git config --local user.name "HeroZero Bot"
-          git add logs/
-          git commit -m "Auto-save Hero-Zero logs $(date +'%Y-%m-%d')" || echo "No new logs"
-          git push
+  afternoon:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.mode == 'run')
+    needs: morning
+    runs-on: ubuntu-latest
+    timeout-minutes: 220
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PAPER_PHASE: afternoon
+      PAPER_MODE: run
+      PAPER_EPOCH: ${{ vars.KOTAK_PAPER_STATE_START_DATE }}
+      PAPER_EXPECTED: ${{ needs.morning.outputs.checkpoint }}
+    steps: *paper_session

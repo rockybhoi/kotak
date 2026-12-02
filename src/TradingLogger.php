@@ -30,8 +30,7 @@ class TradingLogger
     public function info(string $msg, ?int $ts = null): void
     {
         $line = '[' . date('H:i:s', $ts ?? time()) . '] ' . $this->mask($msg) . "\n";
-        $this->mem[] = $line;
-        if ($this->quiet) return;
+        if ($this->quiet) { $this->mem[] = $line; return; }
         echo $line;
         @file_put_contents("{$this->dir}/{$this->name}_" . date('Y-m-d', $ts ?? time()) . '.log', $line, FILE_APPEND | LOCK_EX);
     }
@@ -42,8 +41,7 @@ class TradingLogger
         $ts = $ts ?? time();
         $rec = ['ts' => $ts, 'time' => date('H:i:s', $ts), 'type' => $type] + $rec;
         $json = $this->mask(json_encode($rec, JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR));
-        $this->mem[] = $json;
-        if ($this->quiet) return;
+        if ($this->quiet) { $this->mem[] = $json; return; }
         @file_put_contents("{$this->dir}/decisions_" . date('Y-m-d', $ts) . '.jsonl', $json . "\n", FILE_APPEND | LOCK_EX);
     }
 

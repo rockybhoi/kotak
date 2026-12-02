@@ -4,17 +4,20 @@
 class OrderExecutionService
 {
     private array $cfg;
-    private ?KotakNeoAPI $api;
+    private ?OrderBroker $api;
     private TradingLogger $log;
     private string $pendFile;
     public bool $uncertain = false; // order status unknown => naya order nahi
 
-    public function __construct(array $cfg, ?KotakNeoAPI $api, TradingLogger $log)
+    public function __construct(array $cfg, ?OrderBroker $api, TradingLogger $log)
     {
         $this->cfg = $cfg;
         $this->api = $api;
         $this->log = $log;
         $this->pendFile = $cfg['data_folder'] . '/pending_orders.json';
+        if ($this->live() && is_file($this->pendFile)) {
+            $this->uncertain = $this->pending() !== [];
+        }
     }
 
     private function live(): bool
@@ -24,7 +27,10 @@ class OrderExecutionService
 
     private function pending(): array
     {
-        return is_file($this->pendFile) ? (json_decode((string)file_get_contents($this->pendFile), true) ?: []) : [];
+        if (!is_file($this->pendFile)) return [];
+        $pending = json_decode((string)file_get_contents($this->pendFile), true);
+        if (!is_array($pending)) throw new RuntimeException('Pending order journal needs manual review.');
+        return $pending;
     }
 
     private function setPending(string $key, ?array $v): void
@@ -48,17 +54,24 @@ class OrderExecutionService
         $deadline = time() + $timeout;
         $last = null;
         do {
-            $o = $this->api->getOrderDetail($id);
+            try { $o = $this->api->getOrderDetail($id); } catch (Throwable $e) { return null; }
             if ($o !== null) {
                 $st = strtolower(trim((string)($o['ordSt'] ?? '')));
-                $filled = (int)($this->field($o, ['fldQty', 'filledQty']) ?? ($st === 'complete' ? $qty : 0));
+                $filled = (int)($this->field($o, ['fldQty', 'filledQty']) ?? -1);
                 $avg = (float)($this->field($o, ['avgPrc', 'avgPrice']) ?? 0);
                 $last = ['status' => $st, 'filled' => $filled, 'avg' => $avg, 'reason' => (string)($o['rejRsn'] ?? '')];
-                if (in_array($st, ['complete', 'rejected', 'cancelled'], true)) return $last;
+                if ($this->confirmedTerminal($last, $qty)) return $last;
             }
             usleep(700000);
         } while (time() < $deadline);
         return $last;
+    }
+
+    private function confirmedTerminal(?array $fill, int $qty): bool
+    {
+        if ($fill === null || !in_array($fill['status'], ['complete', 'rejected', 'cancelled'], true)) return false;
+        if ($fill['filled'] < 0 || $fill['filled'] > $qty || ($fill['status'] === 'complete' && $fill['filled'] !== $qty)) return false;
+        return $fill['filled'] === 0 || $fill['avg'] > 0;
     }
 
     // ENTRY. $ref = reference price (bid/ask based). Return ['ok','qty','price','order_id','estimated','reason']
@@ -70,7 +83,7 @@ class OrderExecutionService
         if (!$this->live()) {
             // simulated fill: ask (agar pata ho) + slippage, warna ltp + assumed slippage
             $base = $ask ?? $ref;
-            $px = roundToTick($base * (1 + $this->cfg['eng_paper_slippage_pct'] / 100));
+            $px = roundToTick($base * (1 + $this->cfg['eng_paper_slippage_pct'] / 100), $c['tick'] ?? 0.05);
             if ($this->api !== null) $this->api->placeOrder($c['symbol'], $qty, 'B', 'L', (string)$px, '0', $segment); // paper log line
             return ['ok' => true, 'qty' => $qty, 'price' => $px, 'order_id' => 'PAPER_' . $ts, 'estimated' => $ask === null, 'reason' => 'paper fill'];
         }
@@ -84,17 +97,21 @@ class OrderExecutionService
             return ['ok' => false, 'reason' => 'order post failed, status uncertain'];
         }
         if (empty($res['nOrdNo'])) {
-            $this->setPending($key, null);
-            return ['ok' => false, 'reason' => 'order rejected: ' . substr(json_encode($res), 0, 120)];
+            if (($res['stat'] ?? '') === 'Not_Ok') {
+                $this->setPending($key, null);
+                return ['ok' => false, 'reason' => 'order rejected'];
+            }
+            $this->uncertain = true;
+            return ['ok' => false, 'reason' => 'entry acknowledgement missing order number'];
         }
         $id = (string)$res['nOrdNo'];
         $this->setPending($key, ['symbol' => $c['symbol'], 'qty' => $qty, 'ts' => $ts, 'status' => 'placed', 'order_id' => $id]);
         $f = $this->waitFill($id, $qty, (int)$this->cfg['eng_fill_timeout_sec']);
-        if ($f === null || !in_array($f['status'], ['complete', 'rejected', 'cancelled'], true)) {
-            $this->api->cancelOrder($id);
+        if (!$this->confirmedTerminal($f, $qty)) {
+            try { $this->api->cancelOrder($id); } catch (Throwable $e) { $this->uncertain = true; return ['ok' => false, 'reason' => 'entry cancellation uncertain']; }
             usleep(800000);
             $f = $this->waitFill($id, $qty, 4);
-            if ($f === null) {
+            if (!$this->confirmedTerminal($f, $qty)) {
                 $this->uncertain = true;
                 $this->log->alert("Entry order {$id} ka status nahi mila (cancel ke baad bhi). Trading halted; broker app check karo.");
                 return ['ok' => false, 'reason' => 'status unknown after cancel'];
@@ -117,14 +134,27 @@ class OrderExecutionService
         try {
             $res = $this->api->placeOrder($c['symbol'], $qty, 'S', 'SL', (string)$px, (string)$trigger, $segment);
         } catch (Throwable $e) {
-            return ['ok' => false, 'reason' => 'SL post failed'];
+            $this->uncertain = true;
+            return ['ok' => false, 'reason' => 'SL submission uncertain'];
         }
-        if (empty($res['nOrdNo'])) return ['ok' => false, 'reason' => 'SL rejected: ' . substr(json_encode($res), 0, 100)];
+        if (empty($res['nOrdNo'])) {
+            $this->uncertain = ($res['stat'] ?? '') !== 'Not_Ok';
+            return ['ok' => false, 'reason' => $this->uncertain ? 'SL acknowledgement uncertain' : 'SL rejected'];
+        }
         $id = (string)$res['nOrdNo'];
         sleep(1);
-        $o = $this->api->getOrderDetail($id);
+        try {
+            $o = $this->api->getOrderDetail($id);
+        } catch (Throwable $e) {
+            $this->uncertain = true;
+            return ['ok' => false, 'order_id' => $id, 'reason' => 'SL status unavailable'];
+        }
         $st = $o ? strtolower((string)($o['ordSt'] ?? '')) : '';
         if ($st === 'rejected' || $st === 'cancelled') return ['ok' => false, 'reason' => 'SL ' . $st . ': ' . ($o['rejRsn'] ?? '')];
+        if (!in_array($st, ['open', 'trigger pending', 'complete'], true)) {
+            $this->uncertain = true;
+            return ['ok' => false, 'order_id' => $id, 'reason' => 'SL status uncertain'];
+        }
         return ['ok' => true, 'order_id' => $id];
     }
 
@@ -150,9 +180,11 @@ class OrderExecutionService
         $o = $this->api->getOrderDetail($pos['sl_order_id']);
         if ($o === null) return null;
         $st = strtolower((string)($o['ordSt'] ?? ''));
-        if ($st === 'complete') return ['filled' => true, 'avg' => (float)($this->field($o, ['avgPrc', 'avgPrice']) ?? $pos['sl']), 'status' => $st];
-        if ($st === 'rejected' || $st === 'cancelled') return ['filled' => false, 'dead' => true, 'status' => $st];
-        return ['filled' => false, 'status' => $st];
+        $filled = (int)($this->field($o, ['fldQty', 'filledQty']) ?? -1);
+        $avg = (float)($this->field($o, ['avgPrc', 'avgPrice']) ?? 0);
+        if ($st === 'complete' && $filled === $pos['qty'] && $avg > 0) return ['filled' => true, 'avg' => $avg, 'status' => $st];
+        $dead = in_array($st, ['rejected', 'cancelled'], true) && $filled === 0;
+        return ['filled' => false, 'dead' => $dead, 'status' => $st];
     }
 
     // EXIT: pehle SL cancel (race check), phir aggressive limit, retry, last resort deeper limit.
@@ -160,18 +192,32 @@ class OrderExecutionService
     {
         if (!$this->live()) {
             $base = $bid ?? $ref;
-            $px = roundToTick(max(0.05, $base * (1 - $this->cfg['eng_paper_slippage_pct'] / 100)));
+            $tick = $pos['tick'] ?? 0.05;
+            $px = roundToTick(max($tick, $base * (1 - $this->cfg['eng_paper_slippage_pct'] / 100)), $tick);
             if ($this->api !== null) {
                 $this->api->cancelOrder($pos['sl_order_id'] ?? 'PAPER_SL');
                 $this->api->placeOrder($pos['symbol'], $pos['qty'], 'S', 'L', (string)$px, '0', $segment);
             }
             return ['ok' => true, 'price' => $px, 'estimated' => $bid === null];
         }
+        if ($this->uncertain) return ['ok' => false, 'reason' => 'unresolved order status'];
+        $key = 'exit|' . $pos['symbol'];
+        $this->setPending($key, ['symbol' => $pos['symbol'], 'qty' => $pos['qty'], 'ts' => $ts, 'status' => 'exit started']);
+        // Leave the journal in place until all sells have a confirmed terminal outcome.
+        $this->uncertain = true;
         if (!empty($pos['sl_order_id'])) {
-            $this->api->cancelOrder($pos['sl_order_id']);
-            usleep(700000);
-            $ss = $this->stopStatus($pos);
-            if ($ss && $ss['filled']) return ['ok' => true, 'price' => $ss['avg'], 'estimated' => false, 'via' => 'broker SL filled during exit'];
+            try {
+                $this->api->cancelOrder($pos['sl_order_id']);
+                $ss = $this->stopStatus($pos);
+            } catch (Throwable $e) {
+                return ['ok' => false, 'reason' => 'protective stop cancellation uncertain'];
+            }
+            if (!empty($ss['filled'])) {
+                $this->setPending($key, null);
+                $this->uncertain = false;
+                return ['ok' => true, 'price' => $ss['avg'], 'estimated' => false, 'via' => 'broker SL filled during exit'];
+            }
+            if (empty($ss['dead'])) return ['ok' => false, 'reason' => 'protective stop is unconfirmed or partially filled'];
         }
         $remaining = $pos['qty'];
         $value = 0.0;
@@ -184,18 +230,27 @@ class OrderExecutionService
                 $this->log->alert('EXIT order response uncertain - broker app check karo!');
                 return ['ok' => false, 'reason' => 'exit post failed'];
             }
-            if (empty($res['nOrdNo'])) continue;
+            if (empty($res['nOrdNo'])) {
+                if (($res['stat'] ?? '') === 'Not_Ok') continue;
+                return ['ok' => false, 'reason' => 'exit acknowledgement missing order number'];
+            }
+            $this->setPending($key, ['symbol' => $pos['symbol'], 'qty' => $remaining, 'ts' => $ts, 'status' => 'exit placed', 'order_id' => (string)$res['nOrdNo']]);
             $f = $this->waitFill((string)$res['nOrdNo'], $remaining, 5);
-            if ($f === null || !in_array($f['status'], ['complete', 'rejected', 'cancelled'], true)) {
-                $this->api->cancelOrder((string)$res['nOrdNo']);
+            if (!$this->confirmedTerminal($f, $remaining)) {
+                try { $this->api->cancelOrder((string)$res['nOrdNo']); } catch (Throwable $e) { return ['ok' => false, 'reason' => 'exit cancellation uncertain']; }
                 usleep(700000);
                 $f = $this->waitFill((string)$res['nOrdNo'], $remaining, 3);
             }
-            if ($f && $f['filled'] > 0) {
+            if (!$this->confirmedTerminal($f, $remaining)) return ['ok' => false, 'reason' => 'exit fill uncertain'];
+            if ($f['filled'] > 0) {
                 $value += $f['filled'] * ($f['avg'] > 0 ? $f['avg'] : $px);
                 $remaining -= $f['filled'];
             }
-            if ($remaining <= 0) return ['ok' => true, 'price' => round($value / $pos['qty'], 2), 'estimated' => false];
+            if ($remaining === 0) {
+                $this->setPending($key, null);
+                $this->uncertain = false;
+                return ['ok' => true, 'price' => round($value / $pos['qty'], 2), 'estimated' => false];
+            }
         }
         $this->uncertain = true;
         $this->log->alert("EXIT poora nahi hua ({$remaining} qty bachi). MANUAL CHECK ZAROORI.");

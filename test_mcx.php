@@ -1,10 +1,9 @@
 <?php
 // test_mcx.php - Live MCX CRUDEOILM 1-Minute Candle Paper Test (Abhi Raat 11:30 PM Tak Chalega)
-date_default_timezone_set('Asia/Kolkata');
-require_once 'KotakNeoAPI.php';
+require_once __DIR__ . '/bootstrap.php';
 
-$config = require 'config.php';
-$config['paper_trade'] = true; // Force Paper Trade for safe night test
+$config = loadConfig();
+$diagnosticLock = acquireRuntimeLock($config, 'trading');
 $api = new KotakNeoAPI($config);
 
 echo "==============================================================\n";
@@ -15,7 +14,10 @@ $api->login();
 echo "[" . date('H:i:s') . "] ✅ Login Successful!\n";
 
 $crude = $api->getMCXCrudeMini();
-if (!$crude) die("❌ Active CRUDEOILM contract nahi mila.\n");
+if (!$crude) {
+    fwrite(STDERR, "Active CRUDEOILM contract unavailable.\n");
+    exit(1);
+}
 
 echo "[" . date('H:i:s') . "] 🛢️ Active Contract: {$crude['symbol']} (Token: {$crude['token']} | Lot: {$crude['lotSize']})\n\n";
 

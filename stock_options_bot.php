@@ -1,9 +1,9 @@
 <?php
 // stock_options_bot.php - F&O Stock Options Breakout Scalper (12:13 PM Handoff & 03:30 PM Final Stop)
-date_default_timezone_set('Asia/Kolkata');
-require_once __DIR__ . '/KotakNeoAPI.php';
+require_once __DIR__ . '/bootstrap.php';
 
-$config = require __DIR__ . '/config.php';
+$config = loadConfig(false);
+$tradingLock = startLegacyStrategy($config);
 $api = new KotakNeoAPI($config);
 
 function getStkOptTradesCountToday($config, $botName)

@@ -18,17 +18,33 @@ class DataRecorder
         foreach ($candles as $n => $c) {
             $ch = [];
             foreach ($chains[$n] ?? [] as $r) {
-                $ch[] = ['s' => $r['symbol'], 'tk' => $r['token'], 'k' => $r['strike'], 't' => $r['type'], 'e' => $r['expiry'], 'l' => $r['lot'], 'q' => array_filter($r['q'], fn($v) => $v !== null)];
+                $ch[] = ['s' => $r['symbol'], 'tk' => $r['token'], 'k' => $r['strike'], 't' => $r['type'], 'e' => $r['expiry'], 'l' => $r['lot'], 'tick' => $r['tick'] ?? null, 'q' => array_filter($r['q'], fn($v) => $v !== null)];
             }
             $idx[$n] = ['c' => $c, 'pc' => $prevClose[$n] ?? null, 'ch' => $ch] + $meta;
         }
-        file_put_contents($this->file, json_encode(['ts' => $closeTs, 'idx' => $idx]) . "\n", FILE_APPEND | LOCK_EX);
+        $row = json_encode(['ts' => $closeTs, 'idx' => $idx], JSON_THROW_ON_ERROR) . "\n";
+        if (@file_put_contents($this->file, $row, FILE_APPEND | LOCK_EX) !== strlen($row)) {
+            throw new RuntimeException('Could not append market snapshot.');
+        }
     }
 
     public function gzipDay(): void
     {
         if (is_file($this->file) && filesize($this->file) > 0) {
-            file_put_contents($this->file . '.gz', gzencode((string)file_get_contents($this->file), 9));
+            $fp = fopen($this->file, 'rb');
+            $tmp = $this->file . '.gz.tmp' . getmypid();
+            $gz = gzopen($tmp, 'wb6');
+            if ($fp === false || $gz === false) throw new RuntimeException('Could not compress recorded snapshots.');
+            try {
+                while (!feof($fp)) {
+                    $chunk = fread($fp, 65536);
+                    if ($chunk === false || gzwrite($gz, $chunk) !== strlen($chunk)) throw new RuntimeException('Snapshot compression failed.');
+                }
+            } finally {
+                fclose($fp);
+                gzclose($gz);
+            }
+            if (!rename($tmp, $this->file . '.gz')) throw new RuntimeException('Could not publish compressed snapshots.');
         }
     }
 }

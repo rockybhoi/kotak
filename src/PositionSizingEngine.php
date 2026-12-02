@@ -10,15 +10,27 @@ class PositionSizingEngine
         return max($entry * $cfg['eng_sl_min_pct'], min($d, $entry * $cfg['eng_sl_max_pct']));
     }
 
-    public static function size(array $cfg, float $entry, float $slDist, int $lot, float $capital, float $openExposure): array
+    public static function size(array $cfg, float $entry, float $slDist, int $lot, float $capital, float $openExposure, PnLCalculator $pnl, string $exchange, float $stopFill, int $ts): array
     {
-        $byRisk = (int)floor($cfg['eng_risk_per_trade'] / max(0.01, $slDist * $lot));
-        $byBudget = (int)floor($cfg['eng_premium_budget'] / max(0.01, $entry * $lot));
-        $byExposure = (int)floor(max(0.0, $capital * $cfg['eng_max_exposure_pct'] - $openExposure) / max(0.01, $entry * $lot));
-        $lots = max(0, min($byRisk, $byBudget, $byExposure, (int)$cfg['eng_max_lots']));
-        return [
-            'lots' => $lots, 'qty' => $lots * $lot, 'by_risk' => $byRisk, 'by_budget' => $byBudget, 'by_exposure' => $byExposure,
-            'risk_rs' => round($lots * $lot * $slDist, 2), 'cost' => round($lots * $lot * $entry, 2),
-        ];
+        $remainingLoss = max(0, $cfg['max_daily_loss'] + min(0, $pnl->dayNet($ts)));
+        $riskLimit = min($remainingLoss, $cfg['eng_risk_per_trade']);
+        $exposureLimit = max(0, $capital * $cfg['eng_max_exposure_pct'] - $openExposure);
+        $qty = 0;
+        $risk = 0.0;
+        $cost = 0.0;
+        if ($lot > 0 && $entry > 0 && $slDist > 0) {
+            for ($lots = 1; $lots <= $cfg['eng_max_lots']; $lots++) {
+                $candidate = $lots * $lot;
+                $premium = $entry * $candidate;
+                $charges = $pnl->charges($premium, $stopFill * $candidate, $exchange, 'opt', $ts);
+                $candidateRisk = $slDist * $candidate + $charges;
+                if ($premium > $cfg['eng_premium_budget'] || $premium > $exposureLimit ||
+                    $premium + $charges > $capital || $candidateRisk > $riskLimit) break;
+                $qty = $candidate;
+                $risk = $candidateRisk;
+                $cost = $premium;
+            }
+        }
+        return ['lots' => $lot > 0 ? intdiv($qty, $lot) : 0, 'qty' => $qty, 'risk_rs' => round($risk, 2), 'cost' => round($cost, 2)];
     }
 }
