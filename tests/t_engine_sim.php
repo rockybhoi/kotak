@@ -1,10 +1,8 @@
 <?php
-// End-to-end: LiveMarketAccess + master + TradingEngine (paper path through KotakNeoAPI::placeOrder) on a simulated trending session.
-require __DIR__ . '/../bootstrap.php';
+// End-to-end: LiveMarketAccess + master + TradingEngine (paper execution through a local broker fixture) on a simulated trending session.
+require __DIR__ . '/test_config.php';
 mt_srand(11);
-$cfg = loadConfig(false);
-$tmp = sys_get_temp_dir() . '/t_sim_' . getmypid(); foreach (['csv', 'data', 'logs'] as $d) @mkdir("$tmp/$d", 0777, true);
-$cfg['data_folder'] = "$tmp/data"; $cfg['log_folder'] = "$tmp/logs"; $cfg['csv_folder'] = "$tmp/csv";
+$cfg = testConfig();
 $cfg['paper_trade'] = true;
 $day = date('Y-m-d'); $off = 315532800; $expTs = strtotime("$day +3 days");
 $rows = [['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'pOptionType', 'dStrikePrice;', 'lExpiryDate', 'lLotSize']];
@@ -14,16 +12,17 @@ foreach ([$expTs, $expTs + 7 * 86400] as $e) for ($k = -14; $k <= 14; $k++) fore
     $K = 24000 + $k * 50; $tok++; $meta[(string)$tok] = [$K, $t, $e];
     $rows[] = [(string)$tok, "NIFTY{$e}{$K}{$t}", 'NIFTY', 'OPTIDX', $t, (string)($K * 100), $e - $off, '65'];
 }
-$fh = fopen("$tmp/csv/nse_fo_$day.csv", 'w'); foreach ($rows as $r) fputcsv($fh, $r); fclose($fh);
+$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w'); foreach ($rows as $r) fputcsv($fh, $r); fclose($fh);
 
-class SimApi extends KotakNeoAPI {
+class SimApi implements MarketDataBroker, OrderBroker {
     public int $ts = 0; public float $F = 24000; public array $meta; public string $csv = ""; public array $orders = [];
-    public function __construct($c, $meta) { parent::__construct($c); $this->meta = $meta; $this->csv = $c['csv_folder']; }
+    public function __construct($c, $meta) { $this->meta = $meta; $this->csv = $c['csv_folder']; }
     public function downloadMasterCsv($seg) { return $this->csv . "/{$seg}_" . date('Y-m-d') . '.csv'; }
     public function placeOrder($s, $q, $tt, $ot = 'MKT', $pr = '0', $tp = '0', $seg = 'nse_cm') { $this->orders[] = "$tt $ot $q $s @$pr trig$tp"; return ['nOrdNo' => 'P' . count($this->orders)]; }
+    public function getOrderDetail($id): ?array { throw new LogicException('Paper execution must not query the order book.'); }
     public function cancelOrder($id) { return ['stat' => 'Ok']; }
     public function modifyOrder($id, $s, $q, $t, $o = 'SL-M', $seg = 'nse_cm', $tt = 'S', $pr = '0') { $this->orders[] = "modify trig$t"; return ['nOrdNo' => $id]; }
-    public function getQuotes($seg, array $tokens, $kind = 'ltp') {
+    public function getQuotes($seg, array $tokens, $kind = 'ltp'): array {
         $out = [];
         foreach ($tokens as $t) {
             if ($t == '5001') { $out[$t] = ['exchange_token' => $t, 'ltp' => (string)round($this->F, 2), 'volume' => (string)(int)($this->ts / 60 * 9000 * (1 + 0.5 * sin($this->ts / 900))), 'ohlc' => ['open' => '24000', 'high' => '24050', 'low' => '23950', 'close' => '24000']]; continue; }
@@ -33,6 +32,7 @@ class SimApi extends KotakNeoAPI {
             $h = max(0.05, $px * 0.004);
             $out[$t] = ['exchange_token' => $t, 'ltp' => (string)round($px, 2), 'depth' => ['buy' => [['price' => (string)round($px - $h, 2)]], 'sell' => [['price' => (string)round($px + $h, 2)]]]];
         }
+        foreach ($out as &$q) $q['lstup_time'] = (string)$this->ts;
         return $out;
     }
 }
@@ -42,7 +42,7 @@ $master = new InstrumentMasterService($api, $cfg); $master->load(['NIFTY'], $log
 $names = ['NIFTY'];
 $md = new MarketDataService($cfg); $md->register('NIFTY', 'nse_fo');
 $access = new LiveMarketAccess($api, $cfg, $master, $md, $log, $names);
-$pnl = new PnLCalculator($cfg, true); $risk = new RiskManagementEngine($cfg, $pnl, "$tmp/data/engine_state.json");
+$pnl = new PnLCalculator($cfg, true); $risk = new RiskManagementEngine($cfg, $pnl, "{$cfg['data_folder']}/engine_state.json");
 $exec = new OrderExecutionService($cfg, $api, $log);
 $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names);
 
@@ -77,6 +77,6 @@ foreach ($exits as $x) echo "exit: {$x['time']} {$x['WHY_EXIT']} entry {$x['entr
 $led = json_decode(file_get_contents($pnl->ledgerFile($end)), true);
 $sumNet = array_sum(array_column($exits, 'net'));
 check('shared ledger net == sum of exits (accounting consistent)', abs($led['net_pnl'] - $sumNet) < 0.01 && count($led['trades']) === count($exits));
-check('paper orders sent through API (buy limit, SL-limit, sell)', count(array_filter($api->orders, fn($o) => strpos($o, 'B L') === 0)) >= 1 && count(array_filter($api->orders, fn($o) => strpos($o, 'S SL') === 0)) >= 1);
-check('no position left in persisted state', json_decode(file_get_contents("$tmp/data/engine_state.json"), true)['position'] === null);
+check('paper entries submit buy limits and protective SL limits', count(array_filter($api->orders, fn($o) => strpos($o, 'B L') === 0)) >= 1 && count(array_filter($api->orders, fn($o) => strpos($o, 'S SL') === 0)) >= 1);
+check('no position left in persisted state', json_decode(file_get_contents("{$cfg['data_folder']}/engine_state.json"), true)['position'] === null);
 echo "\n$ok passed, $bad failed\n"; exit($bad ? 1 : 0);

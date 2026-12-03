@@ -1,0 +1,95 @@
+<?php
+require __DIR__ . '/test_config.php';
+require_once __DIR__ . '/../.github/scripts/paper_actions.php';
+
+function checkCloud(string $name, bool $passed): void
+{
+    echo ($passed ? 'PASS ' : 'FAIL ') . $name . PHP_EOL;
+    if (!$passed) $GLOBALS['failures']++;
+}
+function cloudRejects(callable $action): bool
+{
+    try {
+        $action();
+        return false;
+    } catch (RuntimeException $e) {
+        return true;
+    }
+}
+
+$failures = 0;
+$cfg = testConfig();
+$cfg['calendar_from'] = '2026-12-01';
+$cfg['calendar_through'] = '2026-12-31';
+$cfg['market_holidays'] = ['2026-12-25'];
+$root = dirname($cfg['data_folder']);
+$created = '2026-12-02T03:37:00Z';
+$window = fn($phase, $when) => paperActionsWindow($cfg, $phase, $created, strtotime($when));
+checkCloud('morning and afternoon trade in separate IST windows',
+    $window('morning', '2026-12-02 09:07') === '12:03:00'
+    && $window('morning', '2026-12-02 12:03') === null
+    && $window('afternoon', '2026-12-02 12:03') === '15:30:00'
+    && $window('afternoon', '2026-12-02 15:27') === null);
+checkCloud('a delayed run cannot start on a later day and a holiday cannot start',
+    $window('morning', '2026-12-03 10:00') === null
+    && paperActionsWindow($cfg, 'morning', '2026-12-25T03:37:00Z', strtotime('2026-12-25 09:07')) === null);
+checkCloud('calendar coverage failure blocks startup',
+    cloudRejects(fn() => paperActionsWindow($cfg, 'morning', '2027-01-04T03:37:00Z', strtotime('2027-01-04 09:07'))));
+
+$day = '2026-12-02';
+$start = 'kotak-paper-v1-start-2026-12-02-morning-400-1';
+$state = str_replace('-start-', '-state-', $start);
+$later = 'kotak-paper-v1-start-2026-12-02-afternoon-401-1';
+$artifact = fn($id, $name, $run, $branch = 'main') => ['id' => $id, 'name' => $name, 'expired' => false,
+    'workflow_run' => ['id' => $run, 'head_branch' => $branch, 'head_repository_id' => 100]];
+checkCloud('empty state is available on the explicitly configured first day only',
+    paperActionsPrevious([['artifacts' => []]], $day, $day, '100') === ''
+    && cloudRejects(fn() => paperActionsPrevious([['artifacts' => []]], $day, '2026-12-03', '100')));
+$known = [$artifact(31, $state, 400), $artifact(30, $start, 400)];
+checkCloud('matching checkpoint wins over a feature branch marker',
+    paperActionsPrevious([['artifacts' => [...$known, $artifact(32, $later, 401, 'feature')]]], $day, $day, '100') === $state);
+checkCloud('an unresolved latest start cannot fall back to a stale checkpoint',
+    cloudRejects(fn() => paperActionsPrevious([['artifacts' => [...$known, $artifact(32, $later, 401)]]], $day, $day, '100')));
+$expired = array_replace($known[0], ['expired' => true]);
+checkCloud('expired checkpoint blocks restart',
+    cloudRejects(fn() => paperActionsPrevious([['artifacts' => [$expired, $known[1]]]], $day, $day, '100')));
+
+$key = base64_encode(random_bytes(32));
+putenv('KOTAK_PAPER_STATE_KEY=' . $key);
+mkdir("$root/source/data/snapshots", 0700, true);
+mkdir("$root/source/logs", 0700, true);
+file_put_contents("$root/source/secrets.php", 'unused sensitive source');
+file_put_contents("$root/source/data/session_example.json", 'fake session secret');
+file_put_contents("$root/source/data/KILL", 'enabled');
+file_put_contents("$root/source/data/engine_state.json", '{"position":{"qty":65}}');
+file_put_contents("$root/source/data/health.json", '{"pid":10}');
+file_put_contents("$root/source/data/snapshots/{$day}.jsonl", "sample quote\n");
+file_put_contents("$root/source/logs/daily_ledger_{$day}.json", '{"net_pnl":42}');
+file_put_contents("$root/source/logs/console_{$day}.log", 'private console');
+$box = "$root/checkpoint.bin";
+paperActionsPack($box, $state, $day, 0, "$root/source");
+checkCloud('encryption hides paper position and console data',
+    !str_contains((string)file_get_contents($box), 'private console') && !str_contains((string)file_get_contents($box), '"qty":65'));
+checkCloud('same-day restore transfers position, kill switch and replay data while excluding secret files and the old heartbeat',
+    paperActionsRestore($box, $state, "$root/restore", $day) === 'morning'
+    && file_get_contents("$root/restore/data/KILL") === 'enabled'
+    && file_get_contents("$root/restore/data/engine_state.json") === '{"position":{"qty":65}}'
+    && is_file("$root/restore/data/snapshots/{$day}.jsonl")
+    && !is_file("$root/restore/data/health.json")
+    && !is_file("$root/restore/data/session_example.json")
+    && !is_file("$root/restore/secrets.php"));
+checkCloud('next-day restore retains risk state and prior ledger for recovery',
+    paperActionsRestore($box, $state, "$root/next", '2026-12-03') === 'prior'
+    && is_file("$root/next/logs/daily_ledger_{$day}.json") && !is_file("$root/next/data/snapshots/{$day}.jsonl"));
+file_put_contents("$root/source/data/cloud_shutdown", $day);
+paperActionsPack($box, $state, $day, 0, "$root/source");
+checkCloud('shutdown checkpoint blocks the afternoon job or a same-day rerun',
+    paperActionsRestore($box, $state, "$root/stopped", $day) === 'halted');
+checkCloud('an archive cannot be substituted for a different run',
+    cloudRejects(fn() => paperActionsRestore($box, str_replace('-400-', '-401-', $state), "$root/wrong", $day)));
+putenv('KOTAK_PAPER_STATE_KEY=' . base64_encode(random_bytes(32)));
+checkCloud('the wrong key is rejected before any files are restored',
+    cloudRejects(fn() => paperActionsRestore($box, $state, "$root/wrong-key", $day))
+    && !is_dir("$root/wrong-key"));
+putenv('KOTAK_PAPER_STATE_KEY');
+exit($failures ? 1 : 0);

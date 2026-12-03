@@ -3,30 +3,40 @@
 //   Actions/VPS env: KOTAK_ACCESS_TOKEN, KOTAK_MOBILE, KOTAK_UCC, KOTAK_MPIN, KOTAK_TOTP_SECRET,
 //                    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
 //   Local PC: secrets.php banao (git me mat daalo): return ['access_token'=>..., 'mobile_number'=>..., 'ucc'=>..., 'mpin'=>..., 'totp_secret'=>..., 'telegram_token'=>..., 'telegram_chat_id'=>...];
-$local = is_file(__DIR__ . '/secrets.php') ? (require __DIR__ . '/secrets.php') : [];
-$env = function ($k, $d = '') {
-    $v = getenv($k);
-    return ($v === false || $v === '') ? $d : $v;
-};
+$credentials = $configCredentials ?? (static function (): array {
+    $local = is_file(__DIR__ . '/secrets.php') ? (require __DIR__ . '/secrets.php') : [];
+    $environment = [
+        'access_token' => 'KOTAK_ACCESS_TOKEN',
+        'mobile_number' => 'KOTAK_MOBILE',
+        'ucc' => 'KOTAK_UCC',
+        'mpin' => 'KOTAK_MPIN',
+        'totp_secret' => 'KOTAK_TOTP_SECRET',
+        'telegram_token' => 'TELEGRAM_BOT_TOKEN',
+        'telegram_chat_id' => 'TELEGRAM_CHAT_ID',
+    ];
+    $values = [];
+    foreach ($environment as $key => $variable) {
+        $value = getenv($variable);
+        $values[$key] = (string)(($value === false || $value === '') ? ($local[$key] ?? '') : $value);
+    }
+    return $values;
+})();
 
-return [
-    // ---------- Secrets (env > secrets.php) ----------
-    'access_token'     => $env('KOTAK_ACCESS_TOKEN', $local['access_token'] ?? ''),
-    'mobile_number'    => $env('KOTAK_MOBILE', $local['mobile_number'] ?? ''),
-    'ucc'              => $env('KOTAK_UCC', $local['ucc'] ?? ''),
-    'mpin'             => $env('KOTAK_MPIN', $local['mpin'] ?? ''),
-    'totp_secret'      => $env('KOTAK_TOTP_SECRET', $local['totp_secret'] ?? ''),
-    'telegram_token'   => $env('TELEGRAM_BOT_TOKEN', $local['telegram_token'] ?? ''),
-    'telegram_chat_id' => $env('TELEGRAM_CHAT_ID', $local['telegram_chat_id'] ?? ''),
-
+return $credentials + [
     // ---------- Global ----------
-    'paper_trade'          => true,    // LIVE ke liye: false + data/LIVE_ARMED file (neeche dekho)
+    'paper_trade'          => true,    // This build requires paper mode
+    'legacy_paper_strategy' => null,   // One explicitly selected legacy PHP filename, for isolated validation
     'total_capital'        => 20000,
     'max_daily_loss'       => 1500,    // sabhi bots ka combined net loss limit (shared ledger)
     'fo_product'           => 'MIS',
-    'ssl_verify'           => false,   // php.ini me cacert.pem set karke true karo
+    'ssl_verify'           => true,    // TLS verification is enforced by KotakNeoAPI
     'min_call_gap'         => 0.35,
     'session_max_age'      => 21600,
+    'quote_max_age_sec'    => 30,
+    // Regular NSE/BSE derivatives sessions reviewed for the remainder of 2026.
+    'calendar_from'       => '2026-12-01',
+    'calendar_through'    => '2026-12-31',
+    'market_holidays'     => ['2026-12-25'],
     'csv_folder'           => __DIR__ . '/csv_files',
     'log_folder'           => __DIR__ . '/logs',
     'data_folder'          => __DIR__ . '/data',
@@ -131,7 +141,8 @@ return [
     // charges (verify with Kotak/exchange schedule - rates badalte rehte hain)
     'charges' => [
         'brokerage_flat'   => 20.0,
-        'stt_opt_sell'     => 0.001,
+        'stt_opt_sell'     => 0.0015,  // NSE/FA TAX 73524, effective 2026-04-01
+        'stt_opt_sell_pre_apr_2026' => 0.001,
         'stt_eq_sell'      => 0.00025,
         'txn_opt_NSE'      => 0.0003503,
         'txn_opt_BSE'      => 0.000325,

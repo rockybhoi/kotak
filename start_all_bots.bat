@@ -1,14 +1,12 @@
 @echo off
-cd /d "C:\wamp64\www\kotak"
-if not exist "logs" mkdir logs
-set PHP_EXE="C:\wamp64\bin\php\php8.2.26\php.exe"
-set TODAY=%date:~-4,4%-%date:~-7,2%-%date:~-10,2%
-
-start "0. Telegram Control" cmd /k "%PHP_EXE% telegram_bot.php >> logs\telegram_%TODAY%.log 2>&1"
-start "1. Data Recorder"    cmd /k "%PHP_EXE% recorder.php >> logs\recorder_console_%TODAY%.log 2>&1"
-start "2. Adaptive Engine"  cmd /k "%PHP_EXE% engine.php >> logs\engine_console_%TODAY%.log 2>&1"
-start "3. Equity Bot"       cmd /k "%PHP_EXE% bot.php >> logs\equity_%TODAY%.log 2>&1"
-start "4. Stock Options"    cmd /k "%PHP_EXE% stock_options_bot.php >> logs\stock_opt_%TODAY%.log 2>&1"
-start "5. Hero-Zero"        cmd /k "%PHP_EXE% hero_zero_bot.php >> logs\herozero_%TODAY%.log 2>&1"
-
-echo Sab bots Paper mode me start. (Purana options_bot.php ab engine.php se replace he.)
+setlocal
+cd /d "%~dp0"
+if not defined PHP_EXE set "PHP_EXE=php.exe"
+where "%PHP_EXE%" >nul 2>&1
+if errorlevel 1 if not exist "%PHP_EXE%" (
+    echo PHP CLI was not found. Add PHP to PATH or set PHP_EXE to its full path. 1>&2
+    exit /b 1
+)
+set "XDEBUG_MODE=off"
+"%PHP_EXE%" -d zend.exception_ignore_args=1 -d display_errors=stderr -d log_errors=0 engine.php %*
+exit /b %errorlevel%

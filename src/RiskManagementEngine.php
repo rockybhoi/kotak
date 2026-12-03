@@ -15,7 +15,28 @@ class RiskManagementEngine
         $this->st = ['date' => date('Y-m-d'), 'consec_losses' => 0, 'trades' => 0, 'last_exit_ts' => 0, 'position' => null, 'engine_pnl' => 0.0];
         if ($stateFile && is_file($stateFile)) {
             $d = json_decode((string)file_get_contents($stateFile), true);
-            if (is_array($d) && ($d['date'] ?? '') === date('Y-m-d')) $this->st = $d + $this->st; // sirf aaj ki state resume
+            if (!is_array($d) || !is_string($d['date'] ?? null) || !array_key_exists('position', $d)
+                || !is_int($d['trades'] ?? null) || !is_int($d['consec_losses'] ?? null) || !is_int($d['last_exit_ts'] ?? null)
+                || !is_numeric($d['engine_pnl'] ?? null)) throw new RuntimeException('Invalid engine state. Review the saved state before startup.');
+            $position = $d['position'];
+            if ($position !== null) {
+                foreach (['index', 'segment', 'symbol', 'token', 'entry_ts', 'entry', 'qty', 'sl', 'target', 'expiry', 'exchange', 'regime', 'confidence', 'dir', 'delta', 'atr_u', 'move_u', 'risk_unit', 'peak', 'activated', 'und_inval'] as $key) {
+                    if (!is_array($position) || !isset($position[$key])) throw new RuntimeException('Incomplete persisted paper position.');
+                }
+                if ($position['qty'] <= 0 || $position['entry'] <= 0) throw new RuntimeException('Invalid persisted paper position.');
+                foreach ($pnl->readLedger($position['entry_ts'])['trades'] as $trade) {
+                    if (($trade['trade_id'] ?? null) === PnLCalculator::tradeId($position)) {
+                        $this->st = $d;
+                        $this->onExit((float)$trade['net'], (int)$trade['ts']);
+                        $d = $this->st;
+                        $position = null;
+                        break;
+                    }
+                }
+            }
+            if ($d['date'] === date('Y-m-d')) $this->st = $d;
+            elseif ($position !== null) throw new RuntimeException('An open paper position remains from an earlier session. Review engine_state.json.');
+
         }
     }
 
@@ -53,23 +74,27 @@ class RiskManagementEngine
 
     public function onEntry(array $pos): void
     {
+        $old = $this->st;
         $this->st['trades']++;
         $this->st['position'] = $pos;
-        $this->save();
+        try { $this->save(); } catch (Throwable $e) { $this->st = $old; throw $e; }
     }
 
     public function onPositionUpdate(array $pos): void
     {
+        if ($this->st['position'] === $pos) return;
+        $old = $this->st;
         $this->st['position'] = $pos;
-        $this->save();
+        try { $this->save(); } catch (Throwable $e) { $this->st = $old; throw $e; }
     }
 
     public function onExit(float $net, int $ts): void
     {
+        $old = $this->st;
         $this->st['position'] = null;
         $this->st['last_exit_ts'] = $ts;
         $this->st['engine_pnl'] = round($this->st['engine_pnl'] + $net, 2);
         $this->st['consec_losses'] = $net < 0 ? $this->st['consec_losses'] + 1 : 0;
-        $this->save();
+        try { $this->save(); } catch (Throwable $e) { $this->st = $old; throw $e; }
     }
 }

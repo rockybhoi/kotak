@@ -9,6 +9,7 @@ class ProfitProtectionEngine
     {
         $ts = $mk['ts'];
         $ltp = $mk['ltp'];
+        $tick = $pos['tick'] ?? 0.05;
         $hm = date('H:i:s', $ts);
         $pos['peak'] = max($pos['peak'], $ltp);
 
@@ -22,10 +23,10 @@ class ProfitProtectionEngine
 
         // 3. underlying invalidation (option SL se pehle underlying structure tootna)
         $dir = $pos['dir'];
-        if (($mk['und'] - $pos['und_inval']) * $dir < 0) return ['action' => 'exit', 'reason' => 'underlying invalidation level broke', 'pos' => $pos];
+        if ($mk['und'] !== null && ($mk['und'] - $pos['und_inval']) * $dir < 0) return ['action' => 'exit', 'reason' => 'underlying invalidation level broke', 'pos' => $pos];
 
         // 4. momentum deterioration (sirf jab trade profit me ho ya hold time > 5 min)
-        $m = $mk['m'] ?? null;
+        $m = $mk['und'] !== null ? ($mk['m'] ?? null) : null;
         if ($m !== null && ($ltp > $pos['entry'] || ($ts - $pos['entry_ts']) > 300)) {
             $against = ($m['kama_slope'] * $dir < -0.15) && (($m['close'] - $m['kama']) * $dir < 0) && ($m['mom10'] * $dir < 0);
             if ($against) return ['action' => 'exit', 'reason' => 'momentum deterioration (kama/price/mom against)', 'pos' => $pos];
@@ -36,7 +37,7 @@ class ProfitProtectionEngine
         $be = $pnl->breakevenPrice($pos['entry'], $pos['qty'], $pos['exchange']);
         if (!$pos['activated'] && $pos['peak'] >= $pos['entry'] + $cfg['eng_activate_r'] * $pos['risk_unit']) {
             $pos['activated'] = true;
-            $new = $be + 0.05;
+            $new = $be + $tick;
         }
         if ($pos['activated']) {
             $volTrail = max($cfg['eng_trail_move_frac'] * abs($pos['delta']) * $pos['move_u'], $cfg['eng_trail_min_pct'] * $pos['peak']);
@@ -49,11 +50,11 @@ class ProfitProtectionEngine
                     $t = max($t, $eq);
                 }
             }
-            $new = max($new ?? 0, $t, $be + 0.05);
+            $new = max($new ?? 0, $t, $be + $tick);
         }
         if ($new !== null) {
-            $new = roundToTick($new);
-            if ($new > $pos['sl'] + 0.05 && $new < $ltp) {
+            $new = roundToTick($new, $tick);
+            if ($new > $pos['sl'] + $tick && $new < $ltp) {
                 return ['action' => 'move_sl', 'new_sl' => $new, 'reason' => $pos['activated'] ? 'trail/breakeven' : '', 'pos' => $pos];
             }
         }

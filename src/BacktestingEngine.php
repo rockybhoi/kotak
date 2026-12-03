@@ -19,7 +19,7 @@ class BacktestingEngine
     // Ek din replay. Return [trades, skips(reason=>count), candlesSeen]
     public static function runDay(array $cfg, array $lines): array
     {
-        if (!$lines) return ['trades' => [], 'skips' => [], 'minutes' => 0];
+        if (!$lines) return ['trades' => [], 'skips' => [], 'minutes' => 0, 'unresolved' => 0, 'missing_quotes' => 0];
         $cfg['paper_trade'] = true;
         $cfg['data_folder'] = sys_get_temp_dir() . '/bt_' . getmypid();
         $cfg['log_folder'] = $cfg['data_folder'];
@@ -29,14 +29,17 @@ class BacktestingEngine
         $risk = new RiskManagementEngine($cfg, $pnl, null);
         $exec = new OrderExecutionService($cfg, null, $log);
         $md = new MarketDataService($cfg);
-        $names = array_keys($lines[0]['idx']);
+        $names = array_unique(array_merge(...array_map(fn($line) => array_keys($line['idx']), $lines)));
         foreach ($names as $n) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
-        $access = new ReplayMarketAccess($cfg['eng_index_segment']);
+        $access = new ReplayMarketAccess($cfg['eng_index_segment'], !empty($cfg['eng_require_book_fill']) ? $cfg['quote_max_age_sec'] : null);
         $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names);
 
+        $lastCandle = [];
         foreach ($lines as $line) {
             $ts = (int)$line['ts'];
             foreach ($line['idx'] as $n => $x) {
+                if (!isset($x['c']['t']) || $x['c']['t'] + 60 > $ts || $x['c']['t'] <= ($lastCandle[$n] ?? 0)) continue;
+                $lastCandle[$n] = $x['c']['t'];
                 if (!$md->has($n)) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
                 $md->ingestCandle($n, $x['c'], $x['pc'] ?? null);
             }
@@ -46,7 +49,10 @@ class BacktestingEngine
             $engine->onCandleClose($ts);
         }
         $last = end($lines);
-        $engine->forceExit('end of data', (int)$last['ts']);
+        // End-of-file can be caused by a recorder outage. Preserve unresolved positions in the report.
+        if (date('H:i:s', (int)$last['ts']) >= $cfg['eng_squareoff_time']) {
+            $engine->forceExit('end of session', (int)$last['ts']);
+        }
 
         $skips = [];
         foreach ($log->mem as $m) {
@@ -62,7 +68,7 @@ class BacktestingEngine
         $trades = $engine->trades;
         foreach ($trades as &$t) $t['date'] = date('Y-m-d', $t['entry_ts']);
         unset($t);
-        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count($lines)];
+        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count($lines), 'unresolved' => (int)($engine->position() !== null), 'missing_quotes' => $access->missingQuotes];
     }
 
     public static function metrics(array $trades): array
@@ -133,8 +139,11 @@ class BacktestingEngine
         $dates = array_keys($days);
         $all = [];
         $skips = [];
+        $unresolved = $missingQuotes = 0;
         foreach ($days as $d => $lines) {
             $r = self::runDay($cfg, $lines);
+            $unresolved += $r['unresolved'];
+            $missingQuotes += $r['missing_quotes'];
             $all = array_merge($all, $r['trades']);
             foreach ($r['skips'] as $k => $v) $skips[$k] = ($skips[$k] ?? 0) + $v;
         }
@@ -152,13 +161,13 @@ class BacktestingEngine
             $folds[] = ['days' => $fd, 'm' => self::metrics(array_values(array_filter($all, fn($t) => in_array($t['date'], $fd, true))))];
         }
         return [
-            'days' => $nd, 'overall' => self::metrics($all), 'in_sample' => ['days' => $isDates, 'm' => self::metrics($is)], 'out_of_sample' => ['days' => $oosDates, 'm' => self::metrics($oos)],
+            'days' => $nd, 'unresolved' => $unresolved, 'missing_quotes' => $missingQuotes, 'overall' => self::metrics($all), 'in_sample' => ['days' => $isDates, 'm' => self::metrics($is)], 'out_of_sample' => ['days' => $oosDates, 'm' => self::metrics($oos)],
             'folds' => $folds,
             'by_index' => self::breakdown($all, fn($t) => $t['index']), 'by_regime' => self::breakdown($all, fn($t) => $t['regime']),
             'by_hour' => self::breakdown($all, fn($t) => date('H', $t['entry_ts']) . 'h'),
             'by_expiry_type' => self::breakdown($all, fn($t) => date('Y-m-d', $t['expiry']) === date('Y-m-d', $t['entry_ts']) ? 'expiry_day' : 'normal_day'),
             'confidence_calibration' => self::calibration($all), 'top_skip_reasons' => array_slice($skips, 0, 12, true),
-            'verdict_oos' => self::verdict(self::metrics($oos)), 'trades' => $all,
+            'verdict_oos' => $unresolved ? 'INCOMPLETE: unresolved positions excluded from metrics.' : self::verdict(self::metrics($oos)), 'trades' => $all,
         ];
     }
 }

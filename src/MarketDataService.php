@@ -18,7 +18,7 @@ class MarketDataService
             'prev_close' => null, 'day_open' => null, 'day_high' => null, 'day_low' => null,
             'last_cum_vol' => null, 'pv' => 0.0, 'vol' => 0.0, 'tp_sum' => 0.0, 'tp_n' => 0,
             'has_volume' => false, 'closed_flag' => false, 'last_close_ts' => null,
-            'pdh' => null, 'pdl' => null,
+            'pdh' => null, 'pdl' => null, 'quote_ts' => null,
         ];
     }
 
@@ -33,7 +33,12 @@ class MarketDataService
         if (!is_file($file)) return false;
         $d = json_decode((string)file_get_contents($file), true);
         if (!is_array($d) || ($d['date'] ?? '') !== date('Y-m-d')) return false;
-        foreach ($d['idx'] as $n => $s) if (isset($this->idx[$n])) $this->idx[$n] = $s + $this->idx[$n];
+        if (!is_array($d['idx'] ?? null)) return false;
+        foreach ($d['idx'] as $n => $s) {
+            if (!is_array($s) || !isset($this->idx[$n])) continue;
+            if (($s['future_token'] ?? null) !== ($this->idx[$n]['future_token'] ?? null)) continue;
+            $this->idx[$n] = $s + $this->idx[$n];
+        }
         $this->clearFlags();
         return true;
     }
@@ -56,6 +61,8 @@ class MarketDataService
     {
         if (!isset($this->idx[$name]) || $ltp <= 0) return;
         $s = &$this->idx[$name];
+        if ($s['quote_ts'] !== null && $ts <= $s['quote_ts']) return;
+        $s['quote_ts'] = $ts;
         $minute = intdiv($ts, 60) * 60;
         if ($prevClose !== null && $prevClose > 0) $s['prev_close'] = $prevClose;
         if ($s['day_open'] === null) $s['day_open'] = $ltp;
@@ -105,6 +112,7 @@ class MarketDataService
         $s['day_high'] = $s['day_high'] === null ? $c['h'] : max($s['day_high'], $c['h']);
         $s['day_low'] = $s['day_low'] === null ? $c['l'] : min($s['day_low'], $c['l']);
         $s['ltp'] = $c['c'];
+        $s['quote_ts'] = $c['t'] + 60;
         $s['tp_sum'] += $c['c'];
         $s['tp_n']++;
         if (($c['v'] ?? null) !== null) {

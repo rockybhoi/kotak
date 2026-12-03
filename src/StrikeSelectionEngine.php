@@ -60,15 +60,19 @@ class StrikeSelectionEngine
                 $k = $dir > 0 ? $atm + $off * $step : $atm - $off * $step; // + = OTM
                 $r = $byStrike[(string)$k] ?? null;
                 if (!$r) continue;
-                $c = ['symbol' => $r['symbol'], 'token' => $r['token'], 'strike' => $k, 'offset' => $off, 'type' => $type, 'expiry' => $exp, 'lot' => $r['lot'], 'expiry_day' => $isExpiryDay, 'reject' => []];
+                $c = ['symbol' => $r['symbol'], 'token' => $r['token'], 'strike' => $k, 'offset' => $off, 'type' => $type, 'expiry' => $exp, 'lot' => $r['lot'], 'tick' => $r['tick'] ?? null, 'expiry_day' => $isExpiryDay, 'reject' => []];
                 $q = $r['q'];
                 $ltp = $q['ltp'];
                 $c['ltp'] = $ltp;
+                $c['ask'] = $q['ask'];
+                $c['bid_qty'] = $q['bid_qty'] ?? null;
+                $c['ask_qty'] = $q['ask_qty'] ?? null;
                 if ($ltp === null || $ltp < $cfg['eng_min_option_ltp']) {
                     $c['reject'][] = 'ltp unavailable/too low';
                     $out[] = $c;
                     continue;
                 }
+                if ($T <= 0 || ($isExpiryDay && date('H:i:s', $ts) >= $cfg['eng_expiry_exit_time'])) $c['reject'][] = 'expiry cutoff reached';
                 if ($isExpiryDay && $hoursLeft < $cfg['eng_min_expiry_hours']) $c['reject'][] = 'expiry too close (' . round($hoursLeft, 1) . 'h)';
                 // spread / liquidity
                 $sp = QuoteParser::spreadPct($q);
@@ -76,7 +80,7 @@ class StrikeSelectionEngine
                 $c['spread_known'] = $sp !== null;
                 $mid = $ltp;
                 if ($sp === null) {
-                    if (!$cfg['eng_allow_unknown_spread_paper'] || empty($cfg['paper_trade'])) $c['reject'][] = 'bid/ask unavailable (live ke liye zaroori)';
+                    if (!$cfg['eng_allow_unknown_spread_paper'] || empty($cfg['paper_trade']) || !empty($cfg['eng_require_book_fill'])) $c['reject'][] = 'bid/ask unavailable (live ke liye zaroori)';
                     $spreadAbs = $ltp * 2 * $cfg['eng_paper_slippage_pct'] / 100; // assumed (flagged)
                 } else {
                     if ($sp > $cfg['eng_max_spread_pct']) $c['reject'][] = 'spread ' . round($sp, 2) . '% > max';
@@ -84,7 +88,9 @@ class StrikeSelectionEngine
                     $mid = ($q['ask'] + $q['bid']) / 2;
                 }
                 $c['spread_abs'] = $spreadAbs;
-                if ($r['lot'] * $ltp > $cfg['eng_premium_budget']) $c['reject'][] = 'lot cost over budget';
+                if (!empty($cfg['eng_require_book_fill']) && empty($c['tick'])) $c['reject'][] = 'tick size unavailable';
+                if ($r['lot'] <= 0) $c['reject'][] = 'invalid lot size';
+                if ($r['lot'] * ($q['ask'] ?? $ltp) > $cfg['eng_premium_budget']) $c['reject'][] = 'lot cost over budget';
 
                 $g = OptionGreeksEngine::greeks($mid, $F, $k, $T, $cfg['eng_risk_free_rate'], $type === 'CE');
                 if ($g === null) {

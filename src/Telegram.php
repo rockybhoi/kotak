@@ -15,7 +15,7 @@ class Telegram
 
     public function enabled(): bool
     {
-        return $this->token !== '' && $this->chatId !== '';
+        return $this->token !== '' && preg_match('/^[1-9]\d*$/D', $this->chatId) === 1;
     }
 
     public function chatId(): string
@@ -28,7 +28,7 @@ class Telegram
         return htmlspecialchars($s, ENT_NOQUOTES, 'UTF-8');
     }
 
-    private function call(string $method, array $params, int $timeout = 10): ?array
+    protected function call(string $method, array $params, int $timeout = 10): ?array
     {
         if ($this->token === '') return null;
         $ch = curl_init("https://api.telegram.org/bot{$this->token}/{$method}");
@@ -38,6 +38,8 @@ class Telegram
             CURLOPT_POSTFIELDS     => http_build_query($params),
             CURLOPT_CONNECTTIMEOUT => 5,
             CURLOPT_TIMEOUT        => $timeout,
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
         ]);
         $res = curl_exec($ch);
         $err = curl_errno($ch);
@@ -76,10 +78,10 @@ class Telegram
         $r = $this->call('getUpdates', ['offset' => $offset, 'timeout' => $timeout, 'allowed_updates' => json_encode(['message'])], $timeout + 5);
         if (!is_array($r) || empty($r['ok'])) return [$offset, []];
         $msgs = [];
-        foreach ($r['result'] as $u) {
+        foreach (($r['result'] ?? []) as $u) {
             $offset = max($offset, (int)$u['update_id'] + 1);
             $m = $u['message'] ?? null;
-            if (!$m || !isset($m['text'])) continue;
+            if (!is_string($m['text'] ?? null) || ($m['chat']['type'] ?? '') !== 'private') continue;
             if ((string)($m['chat']['id'] ?? '') !== $this->chatId) continue; // unauthorised
             $msgs[] = trim($m['text']);
         }

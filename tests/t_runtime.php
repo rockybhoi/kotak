@@ -1,0 +1,209 @@
+<?php
+
+require __DIR__ . '/test_config.php';
+require_once __DIR__ . '/../engine.php';
+
+class RuntimeFakeApi extends KotakNeoAPI
+{
+    public array $responses = [];
+    public array $methods = [];
+
+    protected function sendRequest(string $method, string $url, array $headers, ?string $body): array
+    {
+        $this->methods[] = $method;
+        if (!$this->responses) throw new LogicException('Unexpected request.');
+        return array_shift($this->responses);
+    }
+
+    public static function loginResponses(): array
+    {
+        return [
+            [200, '{"data":{"token":"dummy-view","sid":"dummy-sid"}}', 0],
+            [200, '{"data":{"token":"dummy-trade","sid":"dummy-trade-sid","baseUrl":"https://cis.kotaksecurities.com"}}', 0],
+        ];
+    }
+
+    public function downloadMasterCsv($segName)
+    {
+        return $this->fixture;
+    }
+
+    public string $fixture = '';
+
+    public function getQuotes($segment, array $tokens, $kind = 'ltp'): array
+    {
+        if ($this->fixture === '') return parent::getQuotes($segment, $tokens, $kind);
+        return array_fill_keys($tokens, ['ltp' => '24000', 'lstup_time' => (string)time()]);
+    }
+}
+
+if (($argv[1] ?? '') === '--child') {
+    $cfg = json_decode((string)file_get_contents($argv[2]), true, 512, JSON_THROW_ON_ERROR);
+    $api = new RuntimeFakeApi($cfg);
+    $api->responses = RuntimeFakeApi::loginResponses();
+    $api->fixture = $cfg['csv_folder'] . '/fixture.csv';
+    exit(runPaperSystem(['no-summary' => true], $cfg, $api));
+}
+
+function checkRuntime(string $name, bool $passed): void
+{
+    echo ($passed ? 'PASS ' : 'FAIL ') . $name . "\n";
+    if (!$passed) $GLOBALS['failed']++;
+}
+
+$failed = 0;
+$cfg = testConfig();
+$cfg['totp_secret'] = 'JBSWY3DPEHPK3PXP';
+$cfg['min_call_gap'] = 0;
+validateBrokerCredentials($cfg);
+validatePaperRuntime($cfg);
+checkRuntime('default configuration requires no watchlist', !isset($cfg['watchlist']) && in_array('NIFTY', $cfg['eng_indices'], true));
+try {
+    validateBrokerCredentials(array_replace($cfg, ['mpin' => '']));
+    checkRuntime('missing credential fails', false);
+} catch (RuntimeException $e) {
+    checkRuntime('missing credential fails', str_contains($e->getMessage(), 'mpin'));
+}
+try {
+    validatePaperRuntime(array_replace($cfg, ['total_capital' => 0]));
+    checkRuntime('zero capital does not pass preflight', false);
+} catch (RuntimeException $e) {
+    checkRuntime('zero capital does not pass preflight', str_contains($e->getMessage(), 'total_capital'));
+}
+checkRuntime('holiday, weekend and unknown calendar fail closed',
+    !regularMarketDay($cfg, strtotime('2026-12-25')) &&
+    !regularMarketDay($cfg, strtotime('2026-12-26')) &&
+    !regularMarketDay($cfg, strtotime('2027-01-04')) &&
+    regularMarketDay($cfg, strtotime('2026-12-24')));
+
+$api = new RuntimeFakeApi(array_replace($cfg, ['session_max_age' => 0]));
+$api->responses = RuntimeFakeApi::loginResponses();
+$api->login();
+checkRuntime('mock TOTP then MPIN establish the trade session', $api->methods === ['POST', 'POST'] && $api->tradingToken === 'dummy-trade');
+$api->responses = RuntimeFakeApi::loginResponses();
+$api->refreshSessionIfNeeded();
+checkRuntime('expired local session reauthenticates', count($api->methods) === 4);
+foreach ([[401, '{}', 0], [429, '{}', 0], [0, false, 28], [200, '{"stat":"Not_Ok","stCode":1009}', 0]] as $response) {
+    $before = count($api->methods);
+    $api->responses = [$response];
+    try {
+        $api->getQuotes('nse_fo', ['bad']);
+        checkRuntime('failed quote returns a safe error', false);
+    } catch (RuntimeException $e) {
+        checkRuntime('one quote attempt handles ' . ($response[2] ? 'timeout' : $response[0] . ' or broker error'), count($api->methods) === $before + 1);
+    }
+}
+
+$log = new TradingLogger($cfg, 't', true);
+$pnl = new PnLCalculator($cfg);
+$ts = strtotime('today 10:30:00');
+$riskFile = $cfg['data_folder'] . '/recovery.json';
+$risk = new RiskManagementEngine($cfg, $pnl, $riskFile);
+$trade = ['segment' => 'nse_fo', 'symbol' => 'NIFTYCE', 'entry_ts' => $ts - 300,
+    'index' => 'NIFTY', 'token' => '101', 'entry' => 100, 'qty' => 65, 'sl' => 90,
+    'target' => 130, 'expiry' => strtotime('+1 day', $ts), 'exchange' => 'NSE', 'regime' => 'trend',
+    'confidence' => .8, 'dir' => 1, 'delta' => .5, 'atr_u' => 1, 'move_u' => 5, 'risk_unit' => 10,
+    'peak' => 100, 'activated' => false, 'und_inval' => 23900];
+$risk->onEntry($trade);
+$exit = $trade + ['exit' => 70, 'ts' => $ts, 'trade_id' => PnLCalculator::tradeId($trade)];
+$pnl->record($exit);
+$pnl->record($exit);
+$recovered = new RiskManagementEngine($cfg, $pnl, $riskFile);
+checkRuntime('crash after writing ledger reconciles once and trips loss limit',
+    $recovered->st['position'] === null && count($pnl->readLedger($ts)['trades']) === 1 &&
+    str_contains($recovered->canEnter($ts, 0)[1], 'daily loss'));
+$emptyPnl = new PnLCalculator($cfg, false);
+checkRuntime('insufficient capital rejects one exchange lot',
+    PositionSizingEngine::size($cfg, 100, 10, 65, 2000, 0, $emptyPnl, 'NSE', 90, $ts)['qty'] === 0);
+checkRuntime('old, missing, and future quote timestamps are unavailable',
+    !QuoteParser::fresh(QuoteParser::parse(['ltp' => 12, 'lstup_time' => $ts - 31]), $ts, 30) &&
+    !QuoteParser::fresh(QuoteParser::parse(['ltp' => 12]), $ts, 30) &&
+    !QuoteParser::fresh(QuoteParser::parse(['ltp' => 12, 'lstup_time' => $ts + 1]), $ts, 30));
+
+$telegram = new class(['telegram_token' => '123:dummy', 'telegram_chat_id' => '42']) extends Telegram {
+    public array $updates = [];
+    public array $messages = [];
+    protected function call(string $method, array $params, int $timeout = 10): ?array
+    {
+        if ($method === 'getUpdates') return ['ok' => true, 'result' => $this->updates];
+        $this->messages[] = $params['text'];
+        return ['ok' => true];
+    }
+};
+$offset = 0;
+$message = static fn(int $id, string $type, string $cmd, int $update): array => ['update_id' => $update, 'message' => [
+    'chat' => ['id' => $id, 'type' => $type], 'text' => $cmd,
+]];
+$telegram->updates = [$message(41, 'private', '/kill', 1), $message(42, 'group', '/kill', 2)];
+pollTelegramCommands($telegram, $cfg, $pnl, $offset);
+checkRuntime('Telegram rejects unauthorized and group commands', !is_file($cfg['data_folder'] . '/KILL') && $offset === 3);
+$telegram->updates = [$message(42, 'private', '/kill', 3), $message(42, 'private', '/pause', 4)];
+pollTelegramCommands($telegram, $cfg, $pnl, $offset);
+checkRuntime('authorized Telegram kill and pause are persisted',
+    is_file($cfg['data_folder'] . '/KILL') && is_file($cfg['data_folder'] . '/PAUSE'));
+$telegram->updates = [$message(42, 'private', '/unkill', 5), $message(42, 'private', '/resume', 6),
+    $message(42, 'private', '/status', 7), $message(42, 'private', '/positions', 8),
+    $message(42, 'private', '/why', 9), $message(42, 'private', '/pnl', 10)];
+pollTelegramCommands($telegram, $cfg, $pnl, $offset);
+checkRuntime('authorized Telegram resumes and serves monitoring commands', !is_file($cfg['data_folder'] . '/KILL')
+    && !is_file($cfg['data_folder'] . '/PAUSE') && count($telegram->messages) === 8 && $offset === 11);
+$telegram->updates = [$message(42, 'private', '/shutdown', 11)];
+pollTelegramCommands($telegram, $cfg, $pnl, $offset);
+checkRuntime('Telegram shutdown is disabled for local operation', !is_file($cfg['data_folder'] . '/cloud_shutdown'));
+$telegram->updates = [$message(42, 'private', '/shutdown', 12)];
+pollTelegramCommands($telegram, array_replace($cfg, ['cloud_shutdown_enabled' => true]), $pnl, $offset);
+checkRuntime('authorized cloud shutdown is scoped to today',
+    file_get_contents($cfg['data_folder'] . '/cloud_shutdown') === date('Y-m-d'));
+
+$cfg['eng_indices'] = ['NIFTY'];
+$cfg['calendar_from'] = $cfg['calendar_through'] = date('Y-m-d');
+$cfg['market_holidays'] = [];
+checkRuntime('closed launcher releases lock and skips authentication', runPaperSystem(['until' => '00:00:00'], $cfg, $api) === 0);
+if (function_exists('proc_open') && (int)date('N') <= 5 && date('H:i:s') < '15:29:30') {
+    $fixture = $cfg['csv_folder'] . '/fixture.csv';
+    $exp = strtotime('+2 days midnight') - 315532800;
+    file_put_contents($fixture, "pSymbol,pTrdSymbol,pSymbolName,pInstType,pOptionType,dStrikePrice;,lExpiryDate,lLotSize,dTickSize\n100,NIFTYFUT,NIFTY,FUTIDX,XX,-1,$exp,65,5\n101,NIFTYCE,NIFTY,OPTIDX,CE,2400000,$exp,65,5\n");
+    $state = $cfg['data_folder'];
+    $cfgFile = "$state/test-launch.json";
+    file_put_contents($cfgFile, json_encode($cfg));
+    $child = proc_open([PHP_BINARY, '-d', 'disable_functions=curl_init', __FILE__, '--child', $cfgFile],
+        [0 => ['pipe', 'r'], 1 => ['file', "$state/child.out", 'w'], 2 => ['file', "$state/child.err", 'w']], $pipes);
+    if (is_resource($child)) {
+        fclose($pipes[0]);
+        $health = null;
+        try {
+            for ($i = 0; $i < 50 && proc_get_status($child)['running']; $i++) {
+                if (is_file("$state/health.json")) {
+                    $health = json_decode((string)@file_get_contents("$state/health.json"), true);
+                    if (in_array($health['status'] ?? '', ['waiting for regular session', 'market data available'], true)) break;
+                }
+                usleep(100000);
+            }
+            try {
+                runPaperSystem(['check' => true], $cfg);
+                checkRuntime('second launcher is rejected', false);
+            } catch (RuntimeException $e) {
+                checkRuntime('second launcher is rejected', str_contains($e->getMessage(), 'trading lock'));
+                if (!str_contains($e->getMessage(), 'trading lock')) echo $e->getMessage() . "\n";
+            }
+            if ($health && runPaperSystem(['stop' => true], $cfg) === 0) {
+                for ($i = 0; $i < 80 && proc_get_status($child)['running']; $i++) usleep(100000);
+            }
+        } catch (RuntimeException $e) {
+            echo $e->getMessage() . "\n";
+        } finally {
+            if (proc_get_status($child)['running']) proc_terminate($child);
+            proc_close($child);
+        }
+        $health = is_file("$state/health.json") ? json_decode((string)file_get_contents("$state/health.json"), true) : [];
+        checkRuntime('mock master process accepts cooperative stop and marks stopped', ($health['status'] ?? null) === 'stopped');
+        if (($health['status'] ?? null) !== 'stopped') echo file_get_contents("$state/child.err");
+        $lock = acquireRuntimeLock($cfg, 'trading');
+        fclose($lock);
+    } else {
+        checkRuntime('mock launcher child could start', false);
+    }
+} else {
+    echo "SKIP active launch fixture outside the supported weekday window\n";
+}
+exit($failed ? 1 : 0);

@@ -1,26 +1,29 @@
 <?php
-// test_connection.php
-require_once 'KotakNeoAPI.php';
-$config = require 'config.php';
-
-$api = new KotakNeoAPI($config);
-
-echo "1. Testing TOTP & MPIN Login...\n";
+// Manual read-only diagnostic for the adaptive market-data path.
+require __DIR__ . '/bootstrap.php';
+$cfg = loadConfig(true);
 try {
+    validatePaperRuntime($cfg);
+    $lock = acquireRuntimeLock($cfg, 'trading');
+    $api = new KotakNeoAPI($cfg);
     $api->login();
-    echo "✅ Login Success!\n";
-    echo "Base URL: " . $api->baseUrl . "\n";
-    echo "Trading Token: " . substr($api->tradingToken, 0, 15) . "...\n\n";
-
-    echo "2. Testing Scrip Master CSV Download & Token Parser...\n";
-    $tokens = $api->getWatchlistTokens($config['watchlist']);
-    print_r($tokens);
-
-    echo "\n3. Testing Last Traded Price (LTP) Fetch...\n";
-    foreach ($tokens as $sym => $tok) {
-        $ltp = $api->getLTP($tok);
-        echo "{$sym} ({$tok}) -> Last Closing LTP: {$ltp}\n";
-    }
-} catch (Exception $e) {
-    echo "❌ Error: " . $e->getMessage() . "\n";
+    echo "Kotak authentication succeeded.\n";
+    $log = new TradingLogger($cfg, 'connection');
+    $master = new InstrumentMasterService($api, $cfg);
+    $master->load($cfg['eng_indices'], $log);
+    $names = $master->indices();
+    if (!$names) throw new RuntimeException('No configured indices resolved to a future and options.');
+    $md = new MarketDataService($cfg);
+    foreach ($names as $name) $md->register($name, $master->segmentOf($name));
+    $access = new LiveMarketAccess($api, $cfg, $master, $md, $log, $names);
+    $quotes = $access->refreshIndices(time());
+    echo 'Indices resolved: ' . implode(', ', $names) . "\n";
+    echo 'Indices with fresh futures quotes: ' . (implode(', ', array_keys($quotes)) ?: 'none') . "\n";
+    exit($quotes ? 0 : 1);
+} catch (RuntimeException $e) {
+    fwrite(STDERR, $e->getMessage() . "\n");
+    exit(1);
+} catch (Throwable $e) {
+    fwrite(STDERR, "Connection diagnostic failed. Check PHP and the configured environment.\n");
+    exit(1);
 }

@@ -3,6 +3,7 @@
 //   php backtest.php [--dir=data/snapshots] [--from=YYYY-MM-DD] [--to=YYYY-MM-DD] [--set=eng_min_confidence=0.75]
 require __DIR__ . '/bootstrap.php';
 $cfg = loadConfig(false);
+$cfg['eng_require_book_fill'] = true;
 $opt = getopt('', ['dir::', 'from::', 'to::', 'set::', 'json::']);
 $dir = $opt['dir'] ?? $cfg['data_folder'] . '/snapshots';
 foreach ((array)($opt['set'] ?? []) as $kv) { // config override: --set=key=value (numbers/bool auto)
@@ -16,16 +17,18 @@ foreach ($files as $f) {
     if (isset($opt['from']) && $d < $opt['from']) continue;
     if (isset($opt['to']) && $d > $opt['to']) continue;
     if (isset($days[$d]) && str_ends_with($f, '.gz')) continue; // plain file ko prefer
-    $days[$d] = BacktestingEngine::loadDay($f);
+    $lines = BacktestingEngine::loadDay($f);
+    if ($lines) $days[$d] = $lines;
 }
 if (!$days) {
-    echo "Koi snapshot data nahi mila ($dir). Pehle recorder.php chalao (kam se kam kuch hafte).\n";
+    echo "Insufficient data: no usable market snapshots in $dir. Start the paper system to record a session.\n";
     exit(1);
 }
 $rep = BacktestingEngine::run($cfg, $days);
 $show = function (string $title, array $m) {
     echo str_pad($title, 22) . json_encode($m, JSON_UNESCAPED_UNICODE) . "\n";
 };
+echo "Unresolved positions: {$rep['unresolved']} | Missing position quotes: {$rep['missing_quotes']}\n";
 echo "=== BACKTEST: {$rep['days']} din | costs + slippage included | 1-min resolution ===\n";
 $show('OVERALL', $rep['overall']);
 $show('IN-SAMPLE', $rep['in_sample']['m']);

@@ -4,11 +4,14 @@
 if (!function_exists('roundToTick')) {
     function roundToTick($price, $tick = 0.05)
     {
-        return round(round($price / $tick) * $tick, 2);
+        return round(round($price / $tick) * $tick, 8);
     }
 }
 
-class KotakNeoAPI
+require_once __DIR__ . '/src/OrderBroker.php';
+require_once __DIR__ . '/src/MarketDataBroker.php';
+
+class KotakNeoAPI implements OrderBroker, MarketDataBroker
 {
     private $config;
     private $loginBaseUrl    = 'https://mis.kotaksecurities.com/login/1.0/tradeApiLogin';
@@ -21,9 +24,12 @@ class KotakNeoAPI
     private $niftyProxyToken   = null;
     private $niftyProxySegment = 'nse_cm';
     private $activeIndexToken  = null;
+    private int $authenticatedAt = 0;
+    private float $nextRequestAt = 0;
 
     public function __construct($config)
     {
+        ini_set('zend.exception_ignore_args', '1');
         $this->config = $config;
         if (($config['paper_trade'] ?? null) !== true) throw new RuntimeException('This build is paper-only.');
         $csvDir = $this->config['csv_folder'] ?? (__DIR__ . '/csv_files');
@@ -66,6 +72,18 @@ class KotakNeoAPI
         foreach (['access_token', 'mobile_number', 'ucc', 'mpin', 'totp_secret'] as $key) {
             if (empty($this->config[$key])) throw new RuntimeException('Missing credential: ' . $key);
         }
+        $stateDir = $this->config['data_folder'] ?? (__DIR__ . '/data');
+        $lock = @fopen($stateDir . '/login.lock', 'c');
+        if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) throw new RuntimeException('Another authentication is in progress.');
+        try {
+            return $this->authenticate();
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    private function authenticate(): bool
+    {
         $totp = $this->generateTOTP($this->config['totp_secret']);
 
         $headers = [
@@ -80,8 +98,8 @@ class KotakNeoAPI
         ]);
 
         $res1 = $this->request('POST', $this->loginBaseUrl, $headers, $payload);
-        if (!isset($res1['data']['token'])) {
-            throw new Exception("TOTP Login Failed");
+        if (empty($res1['data']['token']) || empty($res1['data']['sid'])) {
+            throw new RuntimeException("Kotak TOTP login failed.");
         }
 
         $headers2 = [
@@ -94,15 +112,40 @@ class KotakNeoAPI
         $payload2 = json_encode(['mpin' => $this->config['mpin']]);
 
         $res2 = $this->request('POST', $this->validateBaseUrl, $headers2, $payload2);
-        if (!isset($res2['data']['token'])) {
-            throw new Exception("MPIN Validate Failed");
+        if (empty($res2['data']['token']) || empty($res2['data']['sid']) || !$this->validBrokerUrl($res2['data']['baseUrl'] ?? '')) {
+            throw new RuntimeException("Kotak MPIN validation failed.");
         }
 
         $this->tradingToken = $res2['data']['token'];
         $this->tradingSid   = $res2['data']['sid'];
-        $this->baseUrl      = $res2['data']['baseUrl'];
+        $this->baseUrl      = rtrim($res2['data']['baseUrl'], '/');
+        $this->authenticatedAt = time();
 
         return true;
+    }
+
+    public function relogin()
+    {
+        $this->authenticatedAt = 0;
+        $this->tradingToken = $this->tradingSid = $this->baseUrl = '';
+        return $this->login();
+    }
+
+    public function refreshSessionIfNeeded(): void
+    {
+        if (time() - $this->authenticatedAt >= (int)($this->config['session_max_age'] ?? 21600)) {
+            $this->relogin();
+        }
+    }
+
+    private function validBrokerUrl($url): bool
+    {
+        if (!is_string($url)) return false;
+        $parts = parse_url($url);
+        $host = strtolower($parts['host'] ?? '');
+        return ($parts['scheme'] ?? '') === 'https' && str_ends_with($host, '.kotaksecurities.com')
+            && !isset($parts['user']) && !isset($parts['pass']) && !isset($parts['query']) && !isset($parts['fragment'])
+            && (!isset($parts['port']) || $parts['port'] === 443);
     }
 
     // 3. Shared Daily P&L Ledger + Realistic Indian Charges Calculator
@@ -163,6 +206,9 @@ class KotakNeoAPI
 
     public function isDailyLossLimitHit()
     {
+        $dataDir = $this->config['data_folder'] ?? (__DIR__ . '/data');
+        if (is_file($dataDir . '/KILL') || is_file($dataDir . '/PAUSE')) return true;
+
         $maxLoss = (float)($this->config['max_daily_loss'] ?? 1500);
         $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
         $ledgerFile = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
@@ -180,22 +226,15 @@ class KotakNeoAPI
         if (!is_dir($folder)) mkdir($folder, 0777, true);
         $csvFile = "{$folder}/{$segName}_" . date('Y-m-d') . ".csv";
 
-        foreach (glob("{$folder}/{$segName}_*.csv") as $oldFile) {
-            if ($oldFile !== $csvFile) @unlink($oldFile);
-        }
-
         if (file_exists($csvFile) && filesize($csvFile) > 10000) return $csvFile;
 
         $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'neo-fin-key: neotradeapi'
-        ];
+        $headers = ['Authorization: ' . $this->config['access_token']];
         $res = $this->request('GET', $url, $headers);
         $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
 
         foreach ($paths as $p) {
-            if (stripos($p, $segName) !== false) {
+            if (is_string($p) && preg_match('~(?:^|/)' . preg_quote($segName, '~') . '(?:\.csv|_[^/]+\.csv)$~i', parse_url($p, PHP_URL_PATH) ?? '')) {
                 $this->downloadFileViaCurl($p, $csvFile);
                 if (file_exists($csvFile) && filesize($csvFile) > 10000) {
                     return $csvFile;
@@ -207,26 +246,32 @@ class KotakNeoAPI
 
     private function downloadFileViaCurl($fileUrl, $savePath)
     {
-        $fp = fopen($savePath, 'w+');
-        if ($fp === false) throw new Exception("Cannot create file: {$savePath}");
-
-        $ch = curl_init($fileUrl);
-        curl_setopt($ch, CURLOPT_FILE, $fp);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($ch, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 60);
-        curl_exec($ch);
-        if (curl_errno($ch)) {
-            $err = curl_error($ch);
+        $tmp = $savePath . '.tmp' . getmypid();
+        if (parse_url($fileUrl, PHP_URL_SCHEME) !== 'https') throw new RuntimeException('Instrument master URL requires HTTPS.');
+        $fp = @fopen($tmp, 'wb');
+        if ($fp === false) throw new RuntimeException('Cannot create temporary instrument master.');
+        try {
+            $ch = curl_init($fileUrl);
+            curl_setopt_array($ch, [
+                CURLOPT_FILE => $fp,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_REDIR_PROTOCOLS => CURLPROTO_HTTPS,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
+                CURLOPT_CONNECTTIMEOUT => 10,
+                CURLOPT_TIMEOUT => 30,
+            ]);
+            $ok = curl_exec($ch) && curl_getinfo($ch, CURLINFO_HTTP_CODE) === 200;
             curl_close($ch);
             fclose($fp);
-            @unlink($savePath);
-            throw new Exception("CSV Download cURL Error: " . $err);
+            if (!$ok || filesize($tmp) <= 10000 || !@rename($tmp, $savePath)) {
+                throw new RuntimeException('Instrument master download failed or was incomplete.');
+            }
+        } finally {
+            if (is_resource($fp)) fclose($fp);
+            if (is_file($tmp)) @unlink($tmp);
         }
-        curl_close($ch);
-        fclose($fp);
     }
 
     // 5. Watchlist Token Resolver (nse_cm)
@@ -261,19 +306,8 @@ class KotakNeoAPI
     // 6. Universal LTP Fetch (Any Segment)
     public function getSegmentLTP($segment, $token)
     {
-        $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode("{$segment}|{$token}") . "/ltp";
-        $headers = [
-            'Authorization: ' . $this->config['access_token'],
-            'Auth: ' . $this->tradingToken,
-            'Sid: ' . $this->tradingSid,
-            'neo-fin-key: neotradeapi',
-            'Content-Type: application/json'
-        ];
-        $res = $this->request('GET', $url, $headers);
-        if (isset($res[0]['ltp'])) return (float)$res[0]['ltp'];
-        if (isset($res['data'][0]['ltp'])) return (float)$res['data'][0]['ltp'];
-        if (isset($res['ltp'])) return (float)$res['ltp'];
-        return null;
+        $quotes = $this->getBatchLTP([$token], $segment);
+        return $quotes[(string)$token] ?? null;
     }
 
     public function getLTP($pSymbol)
@@ -291,40 +325,79 @@ class KotakNeoAPI
         return $this->getSegmentLTP($segment, $token);
     }
 
+    public function getMCXLTP($token)
+    {
+        return $this->getSegmentLTP('mcx_fo', $token);
+    }
+
+    public function getMCXCrudeMini(): ?array
+    {
+        $file = $this->downloadMasterCsv('mcx_fo');
+        if ($file === null || ($csv = fopen($file, 'r')) === false) return null;
+
+        try {
+            $header = fgetcsv($csv);
+            if ($header === false) return null;
+            $cols = array_flip(array_map('trim', $header));
+            $fields = ['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'lExpiryDate', 'lLotSize'];
+            if (array_diff($fields, array_keys($cols))) return null;
+
+            $today = strtotime('today');
+            $nearest = null;
+            while (($row = fgetcsv($csv)) !== false) {
+                if (trim($row[$cols['pSymbolName']] ?? '') !== 'CRUDEOILM' ||
+                    trim($row[$cols['pInstType']] ?? '') !== 'FUTCOM') continue;
+
+                $expiry = (int)($row[$cols['lExpiryDate']] ?? 0);
+                if ($expiry > 0 && $expiry < 1700000000) $expiry += 315532800;
+                $token = trim($row[$cols['pSymbol']] ?? '');
+                $symbol = trim($row[$cols['pTrdSymbol']] ?? '');
+                $lotSize = (int)($row[$cols['lLotSize']] ?? 0);
+                if ($expiry < $today || $token === '' || $symbol === '' || $lotSize <= 0) continue;
+                if ($nearest === null || $expiry < $nearest['expiry']) {
+                    $nearest = ['token' => $token, 'symbol' => $symbol, 'lotSize' => $lotSize, 'expiry' => $expiry];
+                }
+            }
+            return $nearest;
+        } finally {
+            fclose($csv);
+        }
+    }
+
     // 7. Batch LTP Fetch (Multi-Segment Support)
     public function getBatchLTP(array $tokens, $segment = 'nse_cm')
     {
-        if (empty($tokens)) return [];
+        $ltp = [];
+        foreach ($this->getQuotes($segment, $tokens) as $token => $quote) {
+            if (isset($quote['ltp']) && is_numeric($quote['ltp'])) $ltp[$token] = (float)$quote['ltp'];
+        }
+        return $ltp;
+    }
 
-        $ltpMap = [];
-        // Chunk by 30 to avoid URL length overflow
+    public function getQuotes($segment, array $tokens, $kind = 'ltp'): array
+    {
+        $quotes = [];
+        $headers = ['Authorization: ' . $this->config['access_token'], 'Content-Type: application/json'];
         foreach (array_chunk($tokens, 30) as $chunk) {
             $parts = [];
-            foreach ($chunk as $tok) {
-                $parts[] = "{$segment}|{$tok}";
+            foreach ($chunk as $token) $parts[] = rawurlencode($segment) . '|' . rawurlencode((string)$token);
+            $url = $this->baseUrl . '/script-details/1.0/quotes/neosymbol/' . implode(',', $parts) . '/' . rawurlencode($kind);
+            $response = $this->request('GET', $url, $headers);
+            if (($response['stat'] ?? '') === 'Not_Ok') {
+                $code = (int)($response['stCode'] ?? 0);
+                throw new RuntimeException('Kotak quote request rejected (code ' . $code . ').', $code);
             }
-            $url = $this->baseUrl . "/script-details/1.0/quotes/neosymbol/" . rawurlencode(implode(',', $parts)) . "/ltp";
-            $headers = [
-                'Authorization: ' . $this->config['access_token'],
-                'Auth: ' . $this->tradingToken,
-                'Sid: ' . $this->tradingSid,
-                'neo-fin-key: neotradeapi',
-                'Content-Type: application/json'
-            ];
-
-            $res = $this->request('GET', $url, $headers);
-            $items = isset($res['data']) ? $res['data'] : (is_array($res) ? $res : []);
-
+            $items = $response['data'] ?? $response;
+            if (!is_array($items)) continue;
+            if (isset($items['exchange_token']) || isset($items['instrument_token']) || isset($items['ltp'])) $items = [$items];
             foreach ($items as $item) {
                 if (!is_array($item)) continue;
-                $tok = $item['exchange_token'] ?? ($item['instrument_token'] ?? null);
-                $ltp = $item['ltp'] ?? null;
-                if ($tok !== null && $ltp !== null) {
-                    $ltpMap[(string)$tok] = (float)$ltp;
-                }
+                $token = $item['exchange_token'] ?? $item['instrument_token'] ?? null;
+                if ($token === null && count($chunk) === 1 && count($items) === 1 && isset($item['ltp'])) $token = $chunk[0];
+                if ($token !== null) $quotes[(string)$token] = $item;
             }
         }
-        return $ltpMap;
+        return $quotes;
     }
 
     // 8. FIXED Multi-Segment Order Placement ('nse_cm', 'nse_fo', 'bse_fo')
@@ -372,21 +445,29 @@ class KotakNeoAPI
             return 'trigger pending';
         }
 
-        $url = $this->baseUrl . "/quick/user/orders";
-        $headers = [
+        $order = $this->getOrderDetail($orderId);
+        return isset($order['ordSt']) ? strtolower(trim((string)$order['ordSt'])) : null;
+    }
+
+    public function getOrderBook(): ?array
+    {
+        if (!empty($this->config['paper_trade'])) return [];
+        $res = $this->request('GET', $this->baseUrl . '/quick/user/orders', [
             'Auth: ' . $this->tradingToken,
             'Sid: ' . $this->tradingSid,
             'neo-fin-key: neotradeapi',
             'Content-Type: application/x-www-form-urlencoded'
-        ];
+        ]);
+        if (isset($res['data']) && is_array($res['data'])) return $res['data'];
+        return null;
+    }
 
-        $res = $this->request('GET', $url, $headers);
-        if (isset($res['data']) && is_array($res['data'])) {
-            foreach ($res['data'] as $order) {
-                if (isset($order['nOrdNo']) && $order['nOrdNo'] == $orderId) {
-                    return strtolower(trim($order['ordSt']));
-                }
-            }
+    public function getOrderDetail($orderId): ?array
+    {
+        $book = $this->getOrderBook();
+        if ($book === null) return null;
+        foreach ($book as $o) {
+            if (isset($o['nOrdNo']) && (string)$o['nOrdNo'] === (string)$orderId) return $o;
         }
         return null;
     }
@@ -412,7 +493,7 @@ class KotakNeoAPI
     }
 
     // 11. FIXED Multi-Segment Modify SL Order
-    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M', $segment = 'nse_cm')
+    public function modifyOrder($orderId, $tradingSymbol, $qty, $newTriggerPrice, $orderType = 'SL-M', $segment = 'nse_cm', $transactionType = 'S', $price = '0')
     {
         $product = ($segment === 'nse_cm') ? 'MIS' : ($this->config['fo_product'] ?? 'MIS');
 
@@ -437,8 +518,8 @@ class KotakNeoAPI
             'dq' => '0',
             'vd' => 'DAY',
             'ts' => $tradingSymbol,
-            'tt' => 'S',
-            'pr' => '0',
+            'tt' => $transactionType,
+            'pr' => (string)$price,
             'tp' => (string)$newTriggerPrice,
             'qt' => (string)$qty,
             'no' => (string)$orderId,
@@ -450,7 +531,23 @@ class KotakNeoAPI
     }
 
     // 12. HTTP Request Handler with Rate-Limit (429) Retry Protection
-    private function request($method, $url, $headers, $body = null, $retry = 1)
+    private function request($method, $url, $headers, $body = null)
+    {
+        if (!$this->validBrokerUrl($url)) throw new RuntimeException('Invalid Kotak API endpoint. Authenticate first.');
+        $wait = $this->nextRequestAt - microtime(true);
+        if ($wait > 0) usleep((int)($wait * 1000000));
+        $this->nextRequestAt = microtime(true) + (float)($this->config['min_call_gap'] ?? 0.35);
+        [$httpCode, $response, $error] = $this->sendRequest($method, $url, $headers, $body);
+        if ($error !== 0 || $response === false) throw new RuntimeException("Kotak transport failed (cURL {$error}).");
+        if ($httpCode < 200 || $httpCode >= 300) {
+            throw new RuntimeException("Kotak returned HTTP {$httpCode}.", $httpCode);
+        }
+        $decoded = json_decode($response, true);
+        if (!is_array($decoded)) throw new RuntimeException('Kotak returned an invalid JSON response.');
+        return $decoded;
+    }
+
+    protected function sendRequest(string $method, string $url, array $headers, ?string $body): array
     {
         $ch = curl_init();
         curl_setopt($ch, CURLOPT_URL, $url);
@@ -469,24 +566,10 @@ class KotakNeoAPI
         }
 
         $response = curl_exec($ch);
-        if (curl_errno($ch)) {
-            $err = curl_error($ch);
-            curl_close($ch);
-            throw new Exception("cURL Error: " . $err);
-        }
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $error = curl_errno($ch);
+        $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
-
-        if ($httpCode === 429 && $retry > 0) {
-            usleep(600000); // 600ms backoff on rate limit
-            return $this->request($method, $url, $headers, $body, $retry - 1);
-        }
-
-        $decoded = json_decode($response, true);
-        if ($decoded === null) {
-            throw new Exception("HTTP {$httpCode}: invalid JSON");
-        }
-        return $decoded;
+        return [$status, $response, $error];
     }
 
     // 13. Top Liquid Gainers Scanner (With 5x MIS Buying Power Awareness)
@@ -1050,5 +1133,26 @@ class KotakNeoAPI
             }
         }
         return null;
+    }
+    public function sendDailySummaryTelegram($label = 'DAILY REPORT')
+    {
+        require_once __DIR__ . '/src/Telegram.php';
+        $tg = new Telegram($this->config);
+        if (!$tg->enabled()) return false;
+        $label = Telegram::esc($label);
+        $logDir = $this->config['log_folder'] ?? (__DIR__ . '/logs');
+        $file = "{$logDir}/daily_ledger_" . date('Y-m-d') . ".json";
+        $d = file_exists($file) ? json_decode((string)file_get_contents($file), true) : null;
+        $mode = 'PAPER';
+        $msg = "📊 <b>{$label}</b> ({$mode}) " . date('d-M-Y H:i') . "\n";
+        if (!is_array($d) || empty($d['trades'])) {
+            $msg .= "Aaj koi trade nahi hua.";
+        } else {
+            $msg .= "Trades: " . count($d['trades']) . " | Gross: ₹" . ($d['gross_pnl'] ?? 0) . " | Charges: ₹" . ($d['charges'] ?? 0) . " | <b>Net: ₹" . ($d['net_pnl'] ?? 0) . "</b>\n";
+            foreach (array_slice($d['trades'], -10) as $t) {
+                $msg .= "• {$t['time']} {$t['bot']} " . Telegram::esc((string)$t['symbol']) . " net ₹{$t['net']}\n";
+            }
+        }
+        return $tg->send($msg);
     }
 }

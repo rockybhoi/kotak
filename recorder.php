@@ -3,6 +3,7 @@
 //   php recorder.php [--until=15:31:00]
 require __DIR__ . '/bootstrap.php';
 $cfg = loadConfig(true);
+$recorderLock = acquireRuntimeLock($cfg, 'recorder');
 $opt = getopt('', ['until::']);
 $until = $opt['until'] ?? '15:31:00';
 $tg = new Telegram($cfg);

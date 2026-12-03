@@ -1,0 +1,2 @@
+# This application is CLI-only. Protect local state and secrets under WAMP's web root.
+Require all denied

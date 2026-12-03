@@ -1,18 +1,10 @@
 # SECRETS - kabhi commit mat karo
 secrets.php
 .env
-data/session_*.json
-data/login.lock
-data/KILL
-data/PAUSE
-data/LIVE_ARMED
-data/engine_state.json
-data/md_state.json
-data/pending_orders.json
-data/instruments_*.json
-data/field_probe.json
+.env.*
+/logs/
+/data/
 # bade / regenerable files
 csv_files/
 cache/
-data/snapshots/*.jsonl
 *.tmp*

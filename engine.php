@@ -1,115 +1,236 @@
 <?php
-// engine.php - Adaptive multi-index options BUYING engine (paper by default).
-//   php engine.php [--until=15:30:30]      (--until=12:12:00 => session handoff: position state save hota he, force-close nahi)
-require __DIR__ . '/bootstrap.php';
-$cfg = loadConfig(true);
-$opt = getopt('', ['until::', 'no-summary']);
-$until = $opt['until'] ?? '15:30:30';
-$data = $cfg['data_folder'];
+// One foreground paper process owns trading, snapshots, and Telegram control.
+require_once __DIR__ . '/bootstrap.php';
+require __DIR__ . '/telegram_bot.php';
 
-$tg  = new Telegram($cfg);
-$log = new TradingLogger($cfg, 'engine', false, $tg);
-$paper = !empty($cfg['paper_trade']);
+function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
+{
+    $data = $cfg['data_folder'];
+    $healthFile = "$data/health.json";
+    $stopFile = "$data/stop_request";
+    if (isset($opt['stop'])) {
+        $health = is_file($healthFile) ? json_decode((string)file_get_contents($healthFile), true) : null;
+        if (empty($health['run_id'])) throw new RuntimeException('No running paper service reported.');
+        // Confirm a process holds the run lock before issuing a cooperative stop request.
+        $lock = @fopen("$data/trading.lock", 'c');
+        if ($lock === false) throw new RuntimeException('Cannot open trading lock.');
+        if (flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            throw new RuntimeException('No paper service holds the trading lock.');
+        }
+        fclose($lock);
+        atomicWrite($stopFile, $health['run_id']);
+        echo "Shutdown requested. Wait for PAPER stopped in the original console.\n";
+        return 0;
+    }
+    validateBrokerCredentials($cfg);
+    validatePaperRuntime($cfg);
+    $cloud = isset($opt['cloud']);
+    if ($cloud) {
+        $cfg['cloud_shutdown_enabled'] = true;
+        if (!extension_loaded('pcntl') || empty($cfg['telegram_token']) || empty($cfg['telegram_chat_id'])) {
+            throw new RuntimeException('Cloud paper operation requires PHP pcntl and Telegram credentials.');
+        }
+        foreach (['curl.cainfo', 'openssl.cafile'] as $setting) {
+            $path = (string)ini_get($setting);
+            if (!is_file($path) || !is_readable($path)) throw new RuntimeException("Cloud CA bundle missing for {$setting}.");
+        }
+    }
+    $cfg['eng_require_book_fill'] = true;
+    $until = $opt['until'] ?? '15:30:00';
+    if (!is_string($until) || !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $until)) {
+        throw new RuntimeException('Use --until=HH:MM:SS.');
+    }
+    $until = min($until, '15:30:00');
+    $tradingLock = acquireRuntimeLock($cfg, 'trading');
+    $recorderLock = acquireRuntimeLock($cfg, 'recorder');
+    $tg = new Telegram($cfg);
+    $telegramLock = $tg->enabled() ? acquireRuntimeLock($cfg, 'telegram') : null;
+    $pnl = new PnLCalculator($cfg);
+    $risk = new RiskManagementEngine($cfg, $pnl, "$data/engine_state.json");
+    $pnl->dayNet();
+    $execLog = new TradingLogger($cfg, 'engine', false, $tg);
+    $exec = new OrderExecutionService($cfg, null, $execLog);
+    $day = date('Y-m-d');
+    if ($day < $cfg['calendar_from'] || $day > $cfg['calendar_through']) {
+        throw new RuntimeException('Exchange calendar does not cover today. Update the verified calendar before startup.');
+    }
+    $calendarOpen = regularMarketDay($cfg, time());
+    $scheduled = $calendarOpen && date('H:i:s') < $until;
+    $services = 'adaptive engine, snapshot recorder, Telegram ' . ($tg->enabled() ? 'enabled' : 'disabled');
+    $execLog->info("PAPER | {$day} Asia/Kolkata | {$services} | end {$until}");
+    if (isset($opt['check'])) {
+        $execLog->info('Offline preflight passed. Session today: ' . ($scheduled ? 'scheduled' : 'closed') . '.');
+        return 0;
+    }
+    if (!$scheduled) {
+        $execLog->info('Market session closed.');
+        return $risk->st['position'] === null ? 0 : 1;
+    }
 
-// LIVE kabhi chupke se enable nahi hota
-if (!$paper) {
-    $armed = is_file("$data/LIVE_ARMED") ? trim((string)file_get_contents("$data/LIVE_ARMED")) : '';
-    if ($armed !== 'I_UNDERSTAND_REAL_MONEY') {
-        $log->alert('LIVE mode refused: paper_trade=false par data/LIVE_ARMED (text: I_UNDERSTAND_REAL_MONEY) nahi mila. Pehle backtest + paper results dekho.');
+    $stop = false;
+    if (PHP_OS_FAMILY === 'Windows') {
+        if (!sapi_windows_set_ctrl_handler(static function () use (&$stop): void { $stop = true; })) {
+            throw new RuntimeException('Could not register console shutdown handler.');
+        }
+    } elseif (extension_loaded('pcntl')) {
+        pcntl_async_signals(true);
+        pcntl_signal(SIGINT, static function () use (&$stop): void { $stop = true; });
+        pcntl_signal(SIGTERM, static function () use (&$stop): void { $stop = true; });
+    }
+
+    $runId = bin2hex(random_bytes(16));
+    $stopRequested = static function () use (&$stop, $stopFile, $runId, $cloud, $data, $day): bool {
+        return $stop = $stop || (is_file($stopFile) && @file_get_contents($stopFile) === $runId)
+            || ($cloud && is_file("$data/cloud_shutdown") && @file_get_contents("$data/cloud_shutdown") === $day);
+    };
+    $heartbeat = static function (string $status, ?array $mark = null) use ($healthFile, $runId): void {
+        atomicWrite($healthFile, json_encode(['pid' => getmypid(), 'run_id' => $runId, 'time' => date('c'), 'status' => $status, 'mark' => $mark], JSON_THROW_ON_ERROR));
+    };
+    $heartbeat('authenticating');
+    $api = $api ?? new KotakNeoAPI($cfg);
+    try {
+        $api->login();
+    } catch (Throwable $e) {
+        $heartbeat('authentication failed');
+        throw $e;
+    }
+    if ($stopRequested()) {
+        $heartbeat('stopped');
+        return 0;
+    }
+    $execLog->alert('PAPER authentication succeeded.', true);
+
+    $master = new InstrumentMasterService($api, $cfg);
+    $heartbeat('loading instrument master');
+    try {
+        $master->load($cfg['eng_indices'], $execLog);
+    } catch (Throwable $e) {
+        $heartbeat('instrument master failed');
+        throw $e;
+    }
+    $names = $master->indices();
+    if (!$names) {
+        $heartbeat('instrument master unavailable');
+        throw new RuntimeException('No indices with a usable future and option master.');
+    }
+    $missing = array_diff($cfg['eng_indices'], $names);
+    if ($missing) $execLog->info('Skipped indices with incomplete masters: ' . implode(', ', $missing));
+    $position = $risk->st['position'];
+    if ($position !== null && !in_array($position['index'], $names, true)) {
+        throw new RuntimeException('Persisted paper position is missing from the available indices. Review engine_state.json.');
+    }
+    $md = new MarketDataService($cfg);
+    foreach ($names as $n) $md->register($n, $master->segmentOf($n), ['future_token' => $master->nearestFuture($n)['token']]);
+    $mdFile = "$data/md_state.json";
+    if ($md->restore($mdFile)) $execLog->info('Restored market data state.');
+    $levelsFile = "$data/levels.json";
+    $levels = is_file($levelsFile) ? (json_decode((string)file_get_contents($levelsFile), true) ?: []) : [];
+    foreach ($names as $n) {
+        if (isset($levels[$n]) && $levels[$n]['date'] < $day) $md->setPrevDayLevels($n, $levels[$n]['h'], $levels[$n]['l']);
+    }
+
+    $access = new LiveMarketAccess($api, $cfg, $master, $md, $execLog, $names);
+    $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $execLog, $names);
+    $recorder = new DataRecorder($cfg);
+    $offsetFile = "$data/telegram_offset";
+    $offset = is_file($offsetFile) ? (int)file_get_contents($offsetFile) : 0;
+    $nextPoll = 0;
+    $failures = 0;
+    $lastHealth = '';
+    $exitCode = 0;
+    $execLog->alert('PAPER started | indices: ' . implode(', ', $names) . ($position ? ' | resumed paper position' : ''), true);
+    try {
+        while (!$stopRequested() && date('Y-m-d') === $day && date('H:i:s') < $until) {
+            if ($tg->enabled() && time() >= $nextPoll) {
+                $previous = $offset;
+                pollTelegramCommands($tg, $cfg, $pnl, $offset);
+                if ($previous !== $offset) atomicWrite($offsetFile, (string)$offset);
+                $nextPoll = time() + 5;
+            }
+            if ($stopRequested()) break;
+            if (date('H:i:s') < '09:15:00') {
+                $heartbeat('waiting for regular session');
+                sleep(2);
+                continue;
+            }
+            try {
+                $api->refreshSessionIfNeeded();
+                $ts = time();
+                $fresh = $access->refreshIndices($ts);
+                $ts = time();
+                $status = $fresh ? 'market data available' : 'no fresh market data';
+                if ($lastHealth !== $status) $execLog->alert($status, true);
+                $lastHealth = $status;
+                if (date('H:i:s', $ts) >= $until) break;
+                $engine->manage($ts);
+                $heartbeat($status, $engine->positionMark());
+                if (!$fresh) throw new RuntimeException('No current futures quotes.');
+                if ($md->anyNewClose() && !$stop) {
+                    $candles = $chains = $previousCloses = [];
+                    foreach ($fresh as $name => $quote) {
+                        if (!$md->idx[$name]['closed_flag']) continue;
+                        $series = $md->candles($name);
+                        $candles[$name] = end($series);
+                        $previousCloses[$name] = $md->idx[$name]['prev_close'];
+                        $chains[$name] = $access->chain($name, time(), $quote['ltp'], $cfg['rec_offsets']);
+                    }
+                    if ($candles) $recorder->record(time(), $candles, $previousCloses, $chains);
+                    $ts = time();
+                    if (!$stopRequested() && date('H:i:s', $ts) < $until) $engine->onCandleClose($ts);
+                    $md->clearFlags();
+                    $md->save($mdFile);
+                }
+                $failures = 0;
+            } catch (RuntimeException $e) {
+                $heartbeat('degraded');
+                $execLog->info('Cycle failed: ' . $e->getMessage());
+                if (++$failures >= 5) {
+                    $execLog->alert('PAPER halted after five consecutive failures. Saved state requires review.');
+                    $exitCode = 1;
+                    break;
+                }
+                if (in_array($e->getCode(), [401, 403], true) && !$stopRequested()) $api->relogin();
+                if ($e->getCode() === 429) {
+                    for ($i = 0; $i < 5 && !$stop; $i++) sleep(1);
+                }
+            }
+            if (!$stop) sleep(2);
+        }
+    } finally {
+        $ts = time();
+        if ($engine->position() !== null && date('Y-m-d', $ts) === $day && date('H:i:s', $ts) >= '09:15:00' && date('H:i:s', $ts) < '15:30:00' && ($stop || date('H:i:s', $ts) >= $cfg['eng_squareoff_time'])) {
+            $engine->forceExit($stop ? 'operator shutdown' : 'session end', $ts);
+        }
+        if ($engine->position() !== null) {
+            $execLog->alert('Open paper position saved. Review it before the next session.');
+            if ($stop || $until >= $cfg['eng_squareoff_time']) $exitCode = 1;
+        }
+        $md->save($mdFile);
+        foreach ($names as $n) {
+            $s = $md->idx[$n];
+            if ($s['day_high'] !== null) $levels[$n] = ['date' => $day, 'h' => $s['day_high'], 'l' => $s['day_low']];
+        }
+        atomicWrite($levelsFile, json_encode($levels, JSON_THROW_ON_ERROR));
+        $recorder->gzipDay();
+        $heartbeat($exitCode ? 'failed; review logs' : 'stopped');
+        $ledger = $pnl->readLedger();
+        $summary = 'PAPER stopped | trades ' . count($ledger['trades'])
+            . ' | gross INR ' . $ledger['gross_pnl'] . ' | charges INR ' . $ledger['charges']
+            . ' | realized net INR ' . $ledger['net_pnl'];
+        if (isset($opt['no-summary']) && !$stop) $execLog->info($summary);
+        else $execLog->alert($summary, true);
+    }
+    return $exitCode;
+}
+
+if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
+    try {
+        $opt = getopt('', ['check', 'stop', 'until:', 'no-summary', 'cloud'], $argsEnd);
+        if ($argsEnd !== $_SERVER['argc']) throw new RuntimeException('Usage: start_all_bots.bat [--check | --stop | --until=HH:MM:SS] [--no-summary]');
+        exit(runPaperSystem($opt, loadConfig(false)));
+    } catch (Throwable $e) {
+        fwrite(STDERR, 'PAPER stopped: ' . ($e instanceof RuntimeException ? $e->getMessage() : 'unexpected application error') . "\n");
         exit(1);
     }
 }
-
-$api = new KotakNeoAPI($cfg);
-try {
-    $api->login();
-} catch (Throwable $e) {
-    $log->alert('Login fail: ' . substr($e->getMessage(), 0, 120));
-    exit(1);
-}
-$log->info('ENGINE start | mode ' . ($paper ? 'PAPER' : 'LIVE') . " | until {$until} | server {$api->baseUrl}");
-
-$master = new InstrumentMasterService($api, $cfg);
-$master->load($cfg['eng_indices'], $log);
-$names = $master->indices();
-if (!$names) {
-    $log->alert('Koi index contract nahi mila (master CSV check karo). Exit.');
-    exit(1);
-}
-$log->info('Indices (futures proxy + options mile): ' . implode(', ', $names) . ' | missing: ' . (implode(', ', array_diff($cfg['eng_indices'], $names)) ?: '-'));
-
-$md = new MarketDataService($cfg);
-foreach ($names as $n) $md->register($n, $master->segmentOf($n), ['lot' => $master->lot($n)]);
-$mdFile = "$data/md_state.json";
-if ($md->restore($mdFile)) $log->info('Market data state restore hua (warm-up bacha).');
-
-// Previous-day levels (kal ke recorded high/low se)
-$levelsFile = "$data/levels.json";
-$levels = is_file($levelsFile) ? (json_decode((string)file_get_contents($levelsFile), true) ?: []) : [];
-foreach ($names as $n) {
-    if (isset($levels[$n]) && $levels[$n]['date'] < date('Y-m-d')) $md->setPrevDayLevels($n, $levels[$n]['h'], $levels[$n]['l']);
-}
-
-$access = new LiveMarketAccess($api, $cfg, $master, $md, $log, $names);
-$pnl    = new PnLCalculator($cfg, true);
-$risk   = new RiskManagementEngine($cfg, $pnl, "$data/engine_state.json");
-$exec   = new OrderExecutionService($cfg, $api, $log);
-$engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names);
-
-if ($risk->st['position'] !== null) {
-    $p = $risk->st['position'];
-    $log->alert("Resume: open position {$p['symbol']} qty {$p['qty']} entry {$p['entry']} SL {$p['sl']}");
-}
-$tg->send('🤖 <b>Engine started</b> (' . ($paper ? 'PAPER' : 'LIVE') . ")\nIndices: " . implode(', ', $names) . "\nUntil {$until}", true);
-
-$fails = 0;
-$lastSave = 0;
-while (true) {
-    $now = date('H:i:s');
-    if ($now >= $until) break;
-    if ($now < '09:15:00') {
-        sleep(2);
-        continue;
-    }
-    if ($now >= '15:30:00') break;
-    try {
-        $ts = time();
-        $access->refreshIndices($ts);
-        if ($md->anyNewClose()) {
-            $md->clearFlags();
-            $engine->onCandleClose($ts);
-            $md->save($mdFile);
-        }
-        $engine->manage($ts);
-        $fails = 0;
-    } catch (Throwable $e) {
-        $fails++;
-        $log->info('Loop error (' . $fails . '): ' . substr($e->getMessage(), 0, 150));
-        if ($fails >= 5) {
-            try {
-                $api->relogin();
-                $fails = 0;
-                $log->info('Re-login OK');
-            } catch (Throwable $e2) {
-                $log->alert('Re-login fail: ' . substr($e2->getMessage(), 0, 100));
-                sleep(15);
-            }
-        }
-    }
-    if ($risk->killRequested() && $engine->position() === null) {
-        $log->info('Kill switch active, position nahi: engine so raha he (Telegram /unkill se resume).');
-        sleep(5);
-    }
-    sleep(2);
-}
-
-// End: handoff ho to position state me rahegi; warna EOD square-off already ProfitProtection kar chuka hoga
-if ($until >= $cfg['eng_squareoff_time'] && $engine->position() !== null) $engine->forceExit('session end', time());
-$md->save($mdFile);
-foreach ($names as $n) { // kal ke liye levels
-    $s = $md->idx[$n];
-    if ($s['day_high'] !== null) $levels[$n] = ['date' => date('Y-m-d'), 'h' => $s['day_high'], 'l' => $s['day_low']];
-}
-atomicWrite($levelsFile, json_encode($levels));
-if (!isset($opt['no-summary'])) $api->sendDailySummaryTelegram($until >= '15:00:00' ? 'ENGINE EOD' : 'ENGINE SESSION HANDOFF');
-$log->info('ENGINE end | engine P&L today: ' . $risk->st['engine_pnl'] . ' | combined day net: ' . $pnl->dayNet());
