@@ -49,6 +49,15 @@ class Telegram
         return is_array($j) ? $j : null;
     }
 
+    public function verifyPrivateChat(): bool
+    {
+        if (!$this->enabled()) return false;
+        $r = $this->call('getChat', ['chat_id' => $this->chatId]);
+        return ($r['ok'] ?? false) === true
+            && (string)($r['result']['id'] ?? '') === $this->chatId
+            && ($r['result']['type'] ?? '') === 'private';
+    }
+
     // HTML parse mode. Rate limit: max 15 msg/min (flood se bachne ke liye)
     public function send(string $html, bool $silent = false): bool
     {

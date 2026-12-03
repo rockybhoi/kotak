@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+export TZ=Asia/Kolkata
 
 work="$RUNNER_TEMP/kotak-paper"
 mkdir -p "$work"
@@ -27,21 +28,43 @@ case "${1:?missing command}" in
 
     "${php_cli[@]}" "$helper" key-check
     day=$(date +%F)
-    gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" > "$work/artifacts.json"
-    previous=$("${php_cli[@]}" "$helper" previous "$PAPER_EPOCH" "$day" "$GITHUB_REPOSITORY_ID" < "$work/artifacts.json")
-    if [[ -n "${PAPER_EXPECTED:-}" && "$previous" != "$PAPER_EXPECTED" ]]; then
-      echo 'The morning checkpoint is not yet visible as the latest checkpoint.' >&2
+    recovery=()
+    expected=${PAPER_EXPECTED:-}
+    if [[ "$PAPER_PHASE" == afternoon && "${PAPER_MORNING_RESULT:-}" == failure ]]; then
+      if [[ -z "$expected" ]]; then
+        echo 'Failed morning job has no confirmed checkpoint upload. Afternoon blocked.' >&2
+        exit 1
+      fi
+      recovery=("$GITHUB_RUN_ID")
+    fi
+    # An uploaded checkpoint can take a short time to appear in the artifact listing.
+    found=false
+    for attempt in 1 2 3; do
+      gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" > "$work/artifacts.json"
+      if previous=$("${php_cli[@]}" "$helper" previous "$PAPER_EPOCH" "$day" "$GITHUB_REPOSITORY_ID" < "$work/artifacts.json") &&
+          [[ -z "$expected" || "$previous" == "$expected" ]]; then
+        found=true
+        break
+      fi
+      if [[ -z "$expected" ]]; then break; fi
+      if (( attempt < 3 )); then sleep 5; fi
+    done
+    if [[ "$found" != true ]]; then
+      echo 'Cannot verify the latest paper checkpoint. Review the previous session.' >&2
       exit 1
     fi
     if [[ -n "$previous" ]]; then
       run_and_attempt=${previous%-*}
       previous_run=${run_and_attempt##*-}
       gh run download "$previous_run" --repo "$GITHUB_REPOSITORY" --name "$previous" --dir "$work/restore"
-      resumed=$("${php_cli[@]}" "$helper" restore "$work/restore/checkpoint.bin" "$previous" "$day")
+      resumed=$("${php_cli[@]}" "$helper" restore "$work/restore/checkpoint.bin" "$previous" "$day" "${recovery[@]}")
       if [[ "$resumed" == halted || "$resumed" == afternoon ||
           ( "$resumed" == morning && "$PAPER_PHASE" == morning ) ]]; then
         echo 'A checkpoint already records this session as finished or stopped.'
         exit 0
+      fi
+      if (( ${#recovery[@]} )); then
+        echo 'Failed morning job has a finalized checkpoint. Continuing to the paper risk-state preflight.'
       fi
     fi
 
@@ -56,6 +79,10 @@ case "${1:?missing command}" in
     "${php_cli[@]}" engine.php --cloud --check
     ;;
   run)
+    if [[ "$(date +%F)" != "$PAPER_DAY" ]]; then
+      echo 'Trading date changed after preflight. Engine start blocked.' >&2
+      exit 1
+    fi
     options=(--cloud "--until=$PAPER_UNTIL")
     if [[ "$PAPER_PHASE" == morning ]]; then options+=(--no-summary); fi
     "${php_cli[@]}" engine.php "${options[@]}" >> "logs/console_$PAPER_DAY.log" 2>&1 &
@@ -87,6 +114,9 @@ case "${1:?missing command}" in
       exit 1
     fi
     "${php_cli[@]}" "$helper" pack "$work/checkpoint.bin" "$PAPER_ARCHIVE" "$PAPER_DAY" "$(< "$work/exit-code")"
+    ;;
+  notify)
+    "${php_cli[@]}" "$helper" notify
     ;;
   *)
     echo 'Unknown paper launcher command.' >&2

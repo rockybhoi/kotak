@@ -9,8 +9,12 @@ class DataRecorder
     public function __construct(private array $cfg, ?int $ts = null)
     {
         $dir = $cfg['data_folder'] . '/snapshots';
-        if (!is_dir($dir)) @mkdir($dir, 0777, true);
+        if (!is_dir($dir)) @mkdir($dir, 0700, true);
+        if (!is_dir($dir) || !is_writable($dir)) throw new RuntimeException('Snapshot directory is not writable.');
         $this->file = $dir . '/' . date('Y-m-d', $ts ?? time()) . '.jsonl';
+        if (file_exists($this->file) && (!is_file($this->file) || !is_writable($this->file))) {
+            throw new RuntimeException('Current snapshot file is not writable.');
+        }
     }
 
     public function record(int $closeTs, array $candles, array $prevClose, array $chains, array $features = []): void
@@ -72,8 +76,21 @@ class DataRecorder
     private function append(array $data): void
     {
         $row = json_encode($data, JSON_THROW_ON_ERROR) . "\n";
-        if (@file_put_contents($this->file, $row, FILE_APPEND | LOCK_EX) !== strlen($row)) {
-            throw new RuntimeException('Could not append market snapshot.');
+        $stream = @fopen($this->file, 'c+b');
+        if ($stream === false) throw new RuntimeException('Could not open market snapshot for append.');
+        try {
+            if (!flock($stream, LOCK_EX) || fseek($stream, 0, SEEK_END) !== 0 || ($offset = ftell($stream)) === false) {
+                throw new RuntimeException('Could not lock or seek to the end of the market snapshot.');
+            }
+            if ($offset > 0 && (fseek($stream, -1, SEEK_END) !== 0 || fread($stream, 1) !== "\n")) {
+                throw new RuntimeException('Market snapshot has an incomplete trailing row. Review before resuming recording.');
+            }
+            if (@fwrite($stream, $row) !== strlen($row) || !@fflush($stream)) {
+                if (!@ftruncate($stream, $offset)) throw new RuntimeException('A partial market snapshot could not be rolled back.');
+                throw new RuntimeException('Could not append market snapshot.');
+            }
+        } finally {
+            fclose($stream);
         }
     }
 

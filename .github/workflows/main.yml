@@ -37,7 +37,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.2"
-          extensions: curl, mbstring, openssl, zlib, pcntl, posix
+          extensions: &php_extensions curl, mbstring, openssl, zlib, pcntl, posix
           coverage: none
       - run: bash -n .github/scripts/paper-session.sh
       - run: sh tests/run_all.sh
@@ -46,7 +46,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 220
+    timeout-minutes: 250
     permissions:
       contents: read
       actions: read
@@ -63,7 +63,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: "8.2"
-          extensions: curl, mbstring, openssl, zlib, pcntl
+          extensions: *php_extensions
           coverage: none
       - name: Plan session and restore checkpoint
         id: prepare
@@ -72,6 +72,7 @@ jobs:
           KOTAK_PAPER_STATE_KEY: ${{ secrets.KOTAK_PAPER_STATE_KEY }}
         run: bash .github/scripts/paper-session.sh prepare
       - name: Validate paper mode, credentials, TLS and persisted state
+        id: check
         if: steps.prepare.outputs.start != '' || steps.prepare.outputs.check_only == 'true'
         env:
           KOTAK_ACCESS_TOKEN: ${{ secrets.KOTAK_ACCESS_TOKEN }}
@@ -122,11 +123,24 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - name: Notify Telegram of a paper runtime failure
+        if: failure() && (github.event_name == 'schedule' || inputs.mode == 'run')
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PAPER_PREPARE_RESULT: ${{ steps.prepare.outcome }}
+          PAPER_CHECK_RESULT: ${{ steps.check.outcome }}
+        run: bash .github/scripts/paper-session.sh notify
+
   afternoon:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.mode == 'run')
-    needs: morning
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.mode == 'run') &&
+      needs.tests.result == 'success' &&
+      (needs.morning.result == 'success' || needs.morning.result == 'failure')
+    needs: [tests, morning]
     runs-on: ubuntu-latest
-    timeout-minutes: 220
+    timeout-minutes: 250
     permissions:
       contents: read
       actions: read
@@ -135,4 +149,5 @@ jobs:
       PAPER_MODE: run
       PAPER_EPOCH: ${{ vars.KOTAK_PAPER_STATE_START_DATE }}
       PAPER_EXPECTED: ${{ needs.morning.outputs.checkpoint }}
+      PAPER_MORNING_RESULT: ${{ needs.morning.result }}
     steps: *paper_session
