@@ -37,7 +37,11 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.2'
+<<<<<<< HEAD
           extensions: curl, mbstring, openssl, zlib, pcntl
+=======
+          extensions: curl, mbstring, openssl, pcntl, posix
+>>>>>>> c5fa3aa7232c0b6a2411d2c613bae487e94cc451
           coverage: none
       - run: bash -n .github/scripts/paper-session.sh
       - run: sh tests/run_all.sh
