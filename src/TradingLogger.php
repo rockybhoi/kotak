@@ -51,6 +51,33 @@ class TradingLogger
         if ($this->tg && !$this->quiet) $this->tg->send(Telegram::esc($this->mask($msg)), $silent);
     }
 
+    public function opportunitySummary(): void
+    {
+        $file = $this->dir . '/decisions_' . date('Y-m-d') . '.jsonl';
+        if (!is_file($file) || !($stream = @fopen($file, 'rb'))) return;
+        $byIndex = $strongest = [];
+        try {
+            while (($line = fgets($stream)) !== false) {
+                $row = json_decode($line, true);
+                if (($row['type'] ?? '') !== 'candidate' || ($row['decision'] ?? '') !== 'NO TRADE') continue;
+                $name = $row['index'];
+                foreach ($row['reasons'] as $reason) {
+                    $reason = preg_replace('/\d+(?:\.\d+)?/', '#', $reason);
+                    $byIndex[$name][$reason] = ($byIndex[$name][$reason] ?? 0) + 1;
+                }
+                $reward = $row['net_reward_per_unit'] ?? null;
+                if ($reward !== null && $reward > ($strongest[$name]['net_reward_per_unit'] ?? 0)) {
+                    $strongest[$name] = array_intersect_key($row, array_flip(['time', 'symbol', 'expiry', 'net_reward_per_unit', 'confidence', 'reasons']));
+                }
+            }
+        } finally {
+            fclose($stream);
+        }
+        foreach ($byIndex as &$counts) arsort($counts);
+        unset($counts);
+        $this->decision('opportunity_summary', ['rejections_by_index' => $byIndex, 'highest_model_reward_rejected' => $strongest]);
+    }
+
     public function notify(string $html, bool $silent = true): void
     {
         if ($this->tg && !$this->quiet) $this->tg->send($this->mask($html), $silent);

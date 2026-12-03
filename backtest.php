@@ -4,12 +4,13 @@
 require __DIR__ . '/bootstrap.php';
 $cfg = loadConfig(false);
 $cfg['eng_require_book_fill'] = true;
-$opt = getopt('', ['dir::', 'from::', 'to::', 'set::', 'json::']);
+$opt = getopt('', ['dir::', 'from::', 'to::', 'set::', 'json::', 'compare', 'symbol:']);
 $dir = $opt['dir'] ?? $cfg['data_folder'] . '/snapshots';
 foreach ((array)($opt['set'] ?? []) as $kv) { // config override: --set=key=value (numbers/bool auto)
     [$k, $v] = array_pad(explode('=', $kv, 2), 2, '');
     $cfg[$k] = is_numeric($v) ? $v + 0 : ($v === 'true' ? true : ($v === 'false' ? false : $v));
 }
+if (isset($opt['symbol'])) $cfg['replay_symbol'] = (string)$opt['symbol'];
 $files = array_merge(glob("$dir/*.jsonl") ?: [], glob("$dir/*.jsonl.gz") ?: []);
 $days = [];
 foreach ($files as $f) {
@@ -24,7 +25,22 @@ if (!$days) {
     echo "Insufficient data: no usable market snapshots in $dir. Start the paper system to record a session.\n";
     exit(1);
 }
+if (isset($opt['compare'])) {
+    $reports = [];
+    foreach (['baseline', 'price', 'oi', 'premium', 'combined'] as $mode) {
+        $reports[$mode] = BacktestingEngine::run(array_replace($cfg, ['replay_strategy' => $mode]), $days);
+        $r = $reports[$mode];
+        echo $mode . ' ' . json_encode(['out_of_sample' => $r['out_of_sample'], 'unresolved' => $r['unresolved'],
+            'trades_per_day' => round($r['overall']['n'] / $r['days'], 2), 'verdict' => $r['verdict_oos']]) . "\n";
+    }
+    if (isset($opt['json'])) file_put_contents($opt['json'], json_encode($reports, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));
+    exit(0);
+}
 $rep = BacktestingEngine::run($cfg, $days);
+if (isset($opt['symbol'])) {
+    foreach ($rep['candidate_trace'] as $row) echo json_encode($row, JSON_THROW_ON_ERROR) . "\n";
+    if (!$rep['candidate_trace']) echo "Insufficient evidence: symbol absent from evaluated candidates.\n";
+}
 $show = function (string $title, array $m) {
     echo str_pad($title, 22) . json_encode($m, JSON_UNESCAPED_UNICODE) . "\n";
 };

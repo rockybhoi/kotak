@@ -12,7 +12,7 @@ class DataRecorder
         $this->file = $dir . '/' . date('Y-m-d', $ts ?? time()) . '.jsonl';
     }
 
-    public function record(int $closeTs, array $candles, array $prevClose, array $chains, array $meta = []): void
+    public function record(int $closeTs, array $candles, array $prevClose, array $chains, array $features = []): void
     {
         $idx = [];
         foreach ($candles as $n => $c) {
@@ -20,7 +20,7 @@ class DataRecorder
             foreach ($chains[$n] ?? [] as $r) {
                 $ch[] = ['s' => $r['symbol'], 'tk' => $r['token'], 'k' => $r['strike'], 't' => $r['type'], 'e' => $r['expiry'], 'l' => $r['lot'], 'tick' => $r['tick'] ?? null, 'q' => array_filter($r['q'], fn($v) => $v !== null)];
             }
-            $idx[$n] = ['c' => $c, 'pc' => $prevClose[$n] ?? null, 'ch' => $ch] + $meta;
+            $idx[$n] = ['c' => $c, 'pc' => $prevClose[$n] ?? null, 'ch' => $ch] + ($features[$n] ?? []);
         }
         $row = json_encode(['ts' => $closeTs, 'idx' => $idx], JSON_THROW_ON_ERROR) . "\n";
         if (@file_put_contents($this->file, $row, FILE_APPEND | LOCK_EX) !== strlen($row)) {

@@ -8,6 +8,7 @@ class TradingEngine
     private StrikeSelectionEngine $strike;
     private TradeMonitor $monitor;
     private array $skipSeen = [];
+    private array $optionSamples = [];
 
     public function __construct(
         private array $cfg,
@@ -70,66 +71,156 @@ class TradingEngine
         return $p ? $p['entry'] * $p['qty'] : 0.0;
     }
 
-    // Har closed 1-min candle par call karo (ts = candle close time)
-    public function onCandleClose(int $ts): void
+    public function onCandleClose(int $ts, ?array $recordedChains = null): void
     {
+        $research = ($this->cfg['replay_strategy'] ?? 'baseline') !== 'baseline';
+        $diagnostics = $research || $recordedChains !== null;
         $rows = MultiIndexScanner::rank($this->cfg, $this->md, $this->names, $ts);
-        foreach ($rows as $r) if (!$r['warming_up']) $this->lastM[$r['index']] = $r['m'];
-
+        $top = $rows[0]['index'] ?? null;
+        $ranked = [];
         $scan = [];
-        foreach ($rows as $r) {
-            $scan[] = $r['warming_up'] ? ['index' => $r['index'], 'warming_up' => true, 'candles' => $r['candles']]
-                : ['index' => $r['index'], 'regime' => $r['regime']['regime'], 'dir' => $r['regime']['direction'], 'score' => round($r['score'], 3), 'eligible' => $r['eligible'], 'adx' => round($r['m']['adx'], 1), 'atr_ratio' => round($r['m']['atr_ratio'], 2), 'why' => $r['reasons'][0]];
-        }
-        $top = $rows[0] ?? null;
-        $this->log->decision('scan', ['indices' => $scan, 'selected' => ($top && !empty($top['eligible'])) ? $top['index'] : null], $ts);
-        if (!$top || $top['warming_up']) return;
+        [$allowed, $riskReason] = $this->risk->canEnter($ts, $this->openExposure());
+        // Drop inactive contracts to bound memory when strikes change.
+        $this->optionSamples = array_filter($this->optionSamples,
+            fn($series) => $ts - $series[array_key_last($series)]['quote_ts'] <= 600);
 
-        // Top index ki chain observe karo (premium history banane ke liye) - position ho ya na ho
-        $F = $this->md->ltp($top['index']);
-        if ($F === null) return;
-        $chain = $this->access->chain($top['index'], $ts, $F);
-        foreach ($chain as $row) if ($row['q']['ltp'] !== null) $this->strike->observe($row['token'], $ts, $row['q']['ltp'], $F);
+        foreach ($rows as $row) {
+            $name = $row['index'];
+            $scan[$name] = ['score' => round($row['score'], 3), 'eligible' => $row['eligible'],
+                'reason' => $row['reasons'][0], 'future_oi' => $row['future_oi'] ?? null];
+            if (!$row['warming_up']) {
+                $previous = $this->lastM[$name] ?? null;
+                $closeTs = $this->md->idx[$name]['last_close_ts'];
+                if (($previous['candle_close_ts'] ?? null) !== $closeTs) {
+                    $row['m']['previous_close_signal'] = $previous && $closeTs - $previous['candle_close_ts'] === 60
+                        ? array_intersect_key($previous, array_flip(['kama_slope', 'kama', 'close', 'mom10'])) : null;
+                    $row['m']['candle_close_ts'] = $closeTs;
+                    $this->lastM[$name] = $row['m'];
+                }
+            }
+            $F = $this->md->ltp($name);
+            if ($F === null || (!$diagnostics && $name !== $top)) continue;
+            if ($row['warming_up'] && !($research && $row['reasons'][0] === 'warm-up (indicators ke liye candles kam)')) continue;
+            $baseline = !$research && $name === $top;
+            $chain = $baseline || $research
+                ? $this->access->chain($name, $ts, $F)
+                : ($recordedChains[$name] ?? []);
+            $chain = $this->observeOptions($chain, $name, $ts, $F, $baseline, $research);
+            if ($diagnostics) $scan[$name]['chain_oi'] = OpenInterest::chain($chain, $F);
+            if ($row['warming_up']) continue;
+            $dir = $row['regime']['direction'];
+            if ($dir === 0) continue;
+            $exchange = $this->access->exchange($name);
+            $selection = $this->strike->select($this->cfg, $chain, $F, $dir, $row['m'], $row['regime'], $ts, $exchange, $this->pnl);
+            if (!$selection['cands']) $scan[$name]['contract_reason'] = $selection['reason'];
 
-        if ($this->position() !== null) return; // position khuli he: monitor sambhalta he
-        if (!$top['eligible']) {
-            $this->skip($ts, ['WHY_SKIP' => 'koi eligible index nahi: ' . $top['index'] . ' - ' . $top['reasons'][0]]);
-            return;
-        }
-        [$ok, $why] = $this->risk->canEnter($ts, $this->openExposure());
-        if (!$ok) {
-            $this->skip($ts, ['WHY_SKIP' => 'risk engine: ' . $why, 'index' => $top['index']]);
-            return;
+            foreach ($selection['cands'] as $candidate) {
+                $reasons = $candidate['reject'];
+                $review = !$reasons ? $this->evaluateContract($row, $candidate, $exchange, $ts) : null;
+                if (!$row['eligible']) $reasons[] = $row['reasons'][0];
+                if (!$allowed) $reasons[] = $riskReason;
+                if ($review) $reasons = array_merge($reasons, $review['reject']);
+                $selected = !$reasons && ($research || ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null)));
+                if (!$selected && !$reasons) $reasons[] = 'baseline considered only its leading index and strike';
+                if ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null) && $reasons) {
+                    $this->skip($ts, ['index' => $name, 'strike' => $candidate['symbol'], 'WHY_SKIP' => implode('; ', $reasons)]);
+                }
+                $item = ['row' => $row, 'candidate' => $candidate, 'review' => $review, 'chain' => $chain,
+                    'F' => $F, 'reasons' => $reasons, 'eligible' => $selected];
+                if ($selected || $diagnostics) $ranked[] = $item;
+            }
+            if ($baseline && !$selection['best'] && $row['eligible'] && $allowed) {
+                $this->skip($ts, ['index' => $name, 'WHY_SKIP' => 'strike selection: ' . $selection['reason']]);
+            }
         }
 
-        $dir = $top['regime']['direction'];
-        $ex = $this->access->exchange($top['index']);
-        $sel = $this->strike->select($this->cfg, $chain, $F, $dir, $top['m'], $top['regime'], $ts, $ex, $this->pnl);
-        $best = $sel['best'];
-        if ($best === null) {
-            $rej = [];
-            foreach ($sel['cands'] as $c) $rej[] = ($c['symbol'] ?? '?') . ': ' . implode('; ', $c['reject']);
-            $this->skip($ts, ['WHY_SKIP' => 'strike selection: ' . ($sel['reason'] ?? ''), 'index' => $top['index'], 'rejected' => array_slice($rej, 0, 12)]);
-            return;
+        if (!$allowed && $this->position() === null && $rows) $this->skip($ts, ['WHY_SKIP' => 'risk engine: ' . $riskReason]);
+        $eligible = array_filter($ranked, fn($item) => $item['eligible']);
+        if ($research) {
+            usort($eligible, static function ($a, $b) {
+                // Rank complete executable candidates using the model reward/risk, evidence and spread-adjusted score.
+                $score = static fn($item) => $item['review']['ev']['rr'] * $item['review']['ev']['confidence']
+                    * $item['row']['score'] * $item['candidate']['score'];
+                return ($score($b) <=> $score($a)) ?: strcmp($a['candidate']['symbol'], $b['candidate']['symbol']);
+            });
         }
+        $winner = $eligible ? reset($eligible) : null;
+        $this->log->decision('scan', ['indices' => $scan, 'selected' => $winner['row']['index'] ?? null], $ts);
+        if ($winner) {
+            $r = $winner['review'];
+            $this->execute($winner['row'], $winner['candidate'], $r['size'], $r['distance'], $r['ev'], $winner['chain'], $r['checks'], $winner['F'], $ts);
+        }
+        if (!$diagnostics) return;
+        foreach ($ranked as $item) {
+            $c = $item['candidate'];
+            $row = $item['row'];
+            $won = $winner && $winner['row']['index'] === $row['index'] && $winner['candidate']['token'] === $c['token'];
+            $reasons = $item['reasons'];
+            if (!$won && !$reasons) $reasons[] = 'lower ranked executable opportunity';
+            $position = $this->position();
+            $entered = $won && $position && $position['index'] === $row['index'] && $position['token'] === $c['token'];
+            if ($won && !$entered) $reasons[] = 'execution rejected';
+            $this->log->decision('candidate', [
+                'date' => date('Y-m-d', $ts), 'index' => $row['index'], 'symbol' => $c['symbol'],
+                'direction' => $c['type'], 'strike' => $c['strike'], 'expiry' => date('Y-m-d', $c['expiry']),
+                'premium' => $c['ltp'], 'volume' => $c['volume'], 'oi' => $c['oi_flow'],
+                'futures_oi' => $row['future_oi'], 'premium_momentum' => $c['prem'] ?? null,
+                'spread_pct' => $c['spread_pct'] ?? null, 'model_greeks' => $c['greeks'] ?? null,
+                'regime' => $row['regime']['regime'],
+                'levels' => ['previous_high' => $this->md->idx[$row['index']]['pdh'], 'previous_low' => $this->md->idx[$row['index']]['pdl'],
+                    'opening_range' => $this->md->orb($row['index']), 'swing_high' => $row['m']['swing_high'], 'swing_low' => $row['m']['swing_low'],
+                    'vwap_or_twap' => $this->md->vwap($row['index'])],
+                'momentum' => $row['m']['mom10'],
+                'structure' => ['opening_range' => $row['m']['orb_state'], 'break_of_structure' => $row['m']['bos'],
+                    'previous_session_break' => $row['m']['pd_break'], 'relative_volume' => $row['m']['rvol'],
+                    'expiry_day' => $c['expiry_day']],
+                'acceleration' => $row['m']['accel'], 'confidence' => $item['review']['ev']['confidence'] ?? null,
+                'net_reward_per_unit' => $c['exp']['net'] ?? null, 'risk' => $item['review']['size']['risk_rs'] ?? null,
+                'decision_latency_sec' => $ts - $this->md->idx[$row['index']]['last_close_ts'],
+                'quote_age_sec' => $c['quote_ts'] !== null ? $ts - $c['quote_ts'] : null,
+                'decision' => $entered ? 'BUY ' . $c['type'] : 'NO TRADE', 'reasons' => $reasons,
+                'checks' => $item['review']['checks'] ?? [],
+            ], $ts);
+        }
+    }
+
+    private function observeOptions(array $chain, string $name, int $ts, float $F, bool $baseline, bool $research): array
+    {
+        foreach ($chain as &$contract) {
+            $quote = $contract['q'];
+            $key = $name . '|' . $contract['token'] . '|' . $contract['expiry'];
+            $contract['history_key'] = $key;
+            if (($quote['quote_ts'] ?? $ts) <= $ts && $quote['ltp'] !== null) {
+                $this->optionSamples[$key] = OpenInterest::observe($this->optionSamples[$key] ?? [], $quote);
+                if ($baseline || $research) {
+                    $sampleTime = $research ? ($quote['quote_ts'] ?? null) : $ts;
+                    if ($sampleTime !== null) $this->strike->observe($key, $sampleTime, $quote['ltp'], $F);
+                }
+            }
+            $contract['oi_flow'] = OpenInterest::trend($this->optionSamples[$key] ?? [], $ts, $this->cfg['quote_max_age_sec']);
+        }
+        unset($contract);
+        return $chain;
+    }
+
+    private function evaluateContract(array $row, array $best, string $exchange, int $ts): array
+    {
         $tick = $best['tick'] ?? 0.05;
         $entry = roundToTick(($best['ask'] ?? $best['ltp']) * (1 + $this->cfg['eng_paper_slippage_pct'] / 100), $tick);
-        $slDist = PositionSizingEngine::stopDistance($this->cfg, $entry, $best['greeks']['delta'], $top['m']['atr']);
-        $stop = roundToTick(max($tick, $entry - $slDist), $tick);
+        $distance = PositionSizingEngine::stopDistance($this->cfg, $entry, $best['greeks']['delta'], $row['m']['atr']);
+        $stop = roundToTick(max($tick, $entry - $distance), $tick);
         $stopFill = roundToTick(max($tick, $stop * (1 - $this->cfg['eng_paper_slippage_pct'] / 100)), $tick);
         $capital = max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
-        $size = PositionSizingEngine::size($this->cfg, $entry, $entry - $stopFill, (int)$best['lot'], $capital, $this->openExposure(), $this->pnl, $ex, $stopFill, $ts);
-        if (($this->cfg['eng_require_book_fill'] ?? false) && (($best['ask_qty'] ?? 0) < $size['qty'] || ($best['bid_qty'] ?? 0) < $size['qty'])) {
-            $this->skip($ts, ['WHY_SKIP' => 'insufficient top-of-book quantity', 'index' => $top['index']]);
-            return;
-        }
-        $ev = EntrySignalEngine::evaluate($this->cfg, $top, $best, $size, $slDist);
+        $size = PositionSizingEngine::size($this->cfg, $entry, $entry - $stopFill, (int)$best['lot'], $capital, $this->openExposure(), $this->pnl, $exchange, $stopFill, $ts);
+        $ev = EntrySignalEngine::evaluate($this->cfg, $row, $best, $size, $distance);
         $checks = array_map(fn($c) => ['pass' => $c['pass'], 'avail' => $c['avail'], 'note' => $c['note']], $ev['checks']);
-        if (!$ev['go']) {
-            $this->log->decision('skip', ['WHY_SKIP' => 'confirmations: ' . ($ev['hard_fail'] ? 'hard fail ' . implode(',', $ev['hard_fail']) : 'confidence ' . $ev['confidence'] . ' < ' . $this->cfg['eng_min_confidence']), 'index' => $top['index'], 'strike' => $best['symbol'], 'confidence' => $ev['confidence'], 'checks' => $checks], $ts);
-            return;
+        $reject = $ev['hard_fail'];
+        if (!$size['qty']) $reject[] = 'lot exceeds available capital, exposure, premium budget or remaining stop risk';
+        if (($this->cfg['eng_require_book_fill'] ?? false) && (($best['ask_qty'] ?? 0) < $size['qty'] || ($best['bid_qty'] ?? 0) < $size['qty'])) {
+            $reject[] = 'insufficient top-of-book quantity';
         }
-        $this->execute($top, $best, $size, $slDist, $ev, $chain, $checks, $F, $ts);
+        if (!$ev['go'] && !$ev['hard_fail']) $reject[] = 'confidence below configured threshold';
+        return compact('distance', 'size', 'ev', 'checks', 'reject');
     }
 
     private function execute(array $top, array $best, array $size, float $slDist, array $ev, array $chain, array $checks, float $F, int $ts): void
@@ -160,6 +251,7 @@ class TradingEngine
             'index' => $top['index'], 'symbol' => $best['symbol'], 'token' => $best['token'], 'strike' => $best['strike'], 'type' => $best['type'],
             'tick' => $tick, 'expiry' => $best['expiry'], 'lot' => $best['lot'], 'qty' => $qty, 'entry' => $entry, 'sl' => $sl, 'sl0' => $sl, 'risk_unit' => $slDist,
             'peak' => $entry, 'delta' => $best['greeks']['delta'], 'dir' => $dir, 'atr_u' => $m['atr'], 'move_u' => $M, 'entry_ts' => $ts, 'exchange' => $this->access->exchange($top['index']),
+            'signal_latency_sec' => $ts - $this->md->idx[$top['index']]['last_close_ts'],
             'segment' => $seg, 'activated' => false, 'und_inval' => $inval, 'target' => roundToTick($entry + $this->cfg['eng_target_r'] * $slDist, $tick),
             'sl_order_id' => $st['order_id'] ?? null, 'regime' => $top['regime']['regime'], 'confidence' => $ev['confidence'], 'fill_estimated' => !empty($fill['estimated']),
         ];

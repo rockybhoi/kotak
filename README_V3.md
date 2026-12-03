@@ -49,6 +49,29 @@ The exported `logs/daily_ledger_YYYY-MM-DD.json` contains daily P&L. Export mult
 
 **Paper only.** Kotak documents static IP validation for place, modify, and cancel order APIs from 1 April 2026. The order session must be created from the whitelisted IP. Kotak lists login and data APIs as exempt from order IP validation. Standard hosted runners use dynamic shared egress. Real-money execution remains disabled, and authenticated hosted market-data access still needs a paper smoke test with the configured account. [Kotak static IP and Algo ID requirements](https://www.kotakneo.com/platform/kotak-neo-trade-api/static-ip-details/) and [GitHub runner networking](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 
+## OI and multi-index research
+
+The running paper service continues to use the baseline entry and exit rules. The alternatives are replay-only. Entry windows, minimum warm-up, slippage, stop limits, daily limits, and the kill switch retain their existing settings.
+
+```powershell
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --compare --json=comparison.json
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --from=2026-12-03 --to=2026-12-03 --symbol=SENSEX26D0384100PE
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --set=replay_strategy=combined --set=replay_exit_confirmed=true
+```
+
+The comparison runs the same chronological split and execution assumptions for baseline, accelerating price action, futures OI confirmation, premium acceleration and liquidity, and combined evidence. The research modes evaluate executable candidates across the recorded indices and strike windows. The two-close exit experiment applies only to discretionary momentum deterioration. Hard stops, targets, structural invalidation, holding-time limits, and scheduled exits still run first. Export comparison JSON for per-index and per-regime metrics, trade counts, charges, drawdown and decision latency.
+
+Decisions include the instrument, expiry, market regime, structure levels, modeled Greeks, quote age, candle-close latency, and exact rejection reasons. The end-of-session decision log summarizes the frequency of rejections and the highest model-reward rejection per index. Model reward is a scenario estimate. Polling and startup timing are logged independently of signal timestamps. The opening strategy still needs completed candles and the entry window still starts at 09:45 IST. Late runner or instrument initialization can delay that further.
+
+OI data comes from timestamped quotes when the broker supplies it. The cached quote probe shows `open_int` on one futures quote. Coverage and independent OI update times are unverified across venues. `last_volume` is excluded from cumulative volume because Kotak's REST and SDK descriptions differ. Missing, stale, unchanged, and non-comparable observations are distinguished. Buildup and unwinding labels describe futures price/OI co-movement. Option premium/OI co-movement is separately recorded and cannot identify buyers or sellers. PCR and concentration changes cover matched near-ATM strikes in each sampled expiry. They are partial-chain measures that can vary with coverage. Large call or put concentrations indicate levels to watch. [Kotak REST quotes](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/market-data-apis/quotes.md) and [Kotak SDK quote fields](https://github.com/Kotak-Neo/kotak-neo-python/blob/main/docs/functions/market_data/quotes.md).
+
+### 3 December 2026 SENSEX case
+
+The cached 1 December BSE master identifies the contract as `SENSEX26D0384100PE` on `bse_fo`, token `823984`, expiry 3 December 2026 and lot size 20. The older scanner accepted NSE instrument codes only. The BSE file uses `IF` and `IO`, and the old cache contains an empty SENSEX entry. The current parser accepts the BSE codes and aliases, rebuilds the old cache, and reports why a market is unavailable. [BSE derivatives instrument codes](https://www.bseindia.com/markets/MarketInfo/DownloadAttach.aspx?attachedId=e29aaba3-ce0b-437b-b2d6-29992a9f11b3&id=20220812-47#page=2).
+
+Kotak's published quote for the contract shows a 306.15 opening premium and 730.10 at 15:30 IST on **2 December**, the session before expiry. That is evidence of a similar move on 2 December. The documented 3 December Actions dispatch skipped the engine and produced no artifacts. The workspace had no timestamped bid, ask, futures or OI recording for either day's move. Replay could therefore establish neither the first eligible signal nor any simulated fill or net P&L. At a hypothetical premium of 300, one lot would cost 6,000 before friction, within the configured 8,500 premium cap and 10,000 exposure ceiling. Executable price, spread, depth, stop risk, elapsed expiry time, and remaining daily risk still govern eligibility. [Kotak contract snapshot](https://www.kotakneo.com/futures-and-options/index-options/bse-sensex-84100-pe/?expiry=03-DEC-2026) and [3 December Actions run](https://github.com/RockyBhoi/kotak/actions/runs/47029919909).
+
+
 ## Start and stop on Windows
 
 Run these commands from PowerShell in the project folder.

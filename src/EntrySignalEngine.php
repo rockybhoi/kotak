@@ -55,7 +55,22 @@ class EntrySignalEngine
             if ($c['pass']) $num += $c['w'];
         }
         $conf = $den > 0 ? $num / $den : 0.0;
+        $mode = $cfg['replay_strategy'] ?? 'baseline';
+        $future = $row['future_oi'] ?? [];
+        $oiAligned = ($future['status'] ?? '') === 'changed' &&
+            ($future['price_change'] ?? 0) * $dir > 0;
+        $premiumAligned = $p !== null && $p['change'] > 0 && $p['broke_high'] &&
+            ($p['acceleration'] ?? 0) > 0 && $cand['spread_known'] && $liqOk;
+        $evidence = match ($mode) {
+            'baseline' => true,
+            'price' => $checks['accel']['pass'],
+            'oi' => $oiAligned,
+            'premium' => $premiumAligned,
+            'combined' => $checks['accel']['pass'] && ($oiAligned || $premiumAligned),
+            default => throw new InvalidArgumentException('Unknown replay strategy'),
+        };
+        if (!$evidence) $hardFail[] = $mode . ' evidence unavailable or unconfirmed';
         $go = !$hardFail && $conf >= $cfg['eng_min_confidence'];
-        return ['go' => $go, 'confidence' => round($conf, 3), 'checks' => $checks, 'hard_fail' => $hardFail, 'rr' => round($rr, 2)];
+        return ['go' => $go, 'confidence' => round($conf, 3), 'checks' => $checks, 'hard_fail' => $hardFail, 'oi_aligned' => $oiAligned, 'premium_aligned' => $premiumAligned, 'rr' => round($rr, 2)];
     }
 }

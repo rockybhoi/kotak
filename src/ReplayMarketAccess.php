@@ -27,6 +27,13 @@ class ReplayMarketAccess
         return ($this->segMap[$name] ?? 'nse_fo') === 'bse_fo' ? 'BSE' : 'NSE';
     }
 
+    public function chains(int $ts): array
+    {
+        $out = [];
+        foreach (array_keys($this->snap) as $name) $out[$name] = $this->chain($name, $ts, 0);
+        return $out;
+    }
+
     public function chain(string $name, int $ts, float $F, ?array $offsets = null): array
     {
         $out = [];

@@ -37,6 +37,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         }
     }
     $cfg['eng_require_book_fill'] = true;
+    $cfg['replay_strategy'] = 'baseline';
+    $cfg['replay_exit_confirmed'] = false;
     $until = $opt['until'] ?? '15:30:00';
     if (!is_string($until) || !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $until)) {
         throw new RuntimeException('Use --until=HH:MM:SS.');
@@ -90,7 +92,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $heartbeat('authenticating');
     $api = $api ?? new KotakNeoAPI($cfg);
     try {
+        $loginStart = microtime(true);
         $api->login();
+        $execLog->info('Broker login milliseconds: ' . (int)((microtime(true) - $loginStart) * 1000));
     } catch (Throwable $e) {
         $heartbeat('authentication failed');
         throw $e;
@@ -104,7 +108,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $master = new InstrumentMasterService($api, $cfg);
     $heartbeat('loading instrument master');
     try {
+        $masterStart = microtime(true);
         $master->load($cfg['eng_indices'], $execLog);
+        $execLog->info('Instrument master milliseconds: ' . (int)((microtime(true) - $masterStart) * 1000));
     } catch (Throwable $e) {
         $heartbeat('instrument master failed');
         throw $e;
@@ -157,7 +163,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
             try {
                 $api->refreshSessionIfNeeded();
                 $ts = time();
+                $quoteStart = microtime(true);
                 $fresh = $access->refreshIndices($ts);
+                $quoteMs = (int)((microtime(true) - $quoteStart) * 1000);
                 $ts = time();
                 $status = $fresh ? 'market data available' : 'no fresh market data';
                 if ($lastHealth !== $status) $execLog->alert($status, true);
@@ -167,17 +175,21 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                 $heartbeat($status, $engine->positionMark());
                 if (!$fresh) throw new RuntimeException('No current futures quotes.');
                 if ($md->anyNewClose() && !$stop) {
-                    $candles = $chains = $previousCloses = [];
+                    $scanStart = microtime(true);
+                    $candles = $chains = $previousCloses = $features = [];
                     foreach ($fresh as $name => $quote) {
                         if (!$md->idx[$name]['closed_flag']) continue;
                         $series = $md->candles($name);
                         $candles[$name] = end($series);
                         $previousCloses[$name] = $md->idx[$name]['prev_close'];
                         $chains[$name] = $access->chain($name, time(), $quote['ltp'], $cfg['rec_offsets']);
+                        $features[$name] = ['fq' => array_intersect_key($quote, array_flip(['ltp', 'oi', 'volume', 'quote_ts'])),
+                            'pdh' => $md->idx[$name]['pdh'], 'pdl' => $md->idx[$name]['pdl']];
                     }
-                    if ($candles) $recorder->record(time(), $candles, $previousCloses, $chains);
+                    if ($candles) $recorder->record(time(), $candles, $previousCloses, $chains, $features);
                     $ts = time();
-                    if (!$stopRequested() && date('H:i:s', $ts) < $until) $engine->onCandleClose($ts);
+                    if (!$stopRequested() && date('H:i:s', $ts) < $until) $engine->onCandleClose($ts, $chains);
+                    $execLog->decision('timing', ['futures_poll_ms' => $quoteMs, 'chain_record_and_scan_ms' => (int)((microtime(true) - $scanStart) * 1000)], $ts);
                     $md->clearFlags();
                     $md->save($mdFile);
                 }
@@ -214,6 +226,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         atomicWrite($levelsFile, json_encode($levels, JSON_THROW_ON_ERROR));
         $recorder->gzipDay();
         $heartbeat($exitCode ? 'failed; review logs' : 'stopped');
+        $execLog->opportunitySummary();
         $ledger = $pnl->readLedger();
         $summary = 'PAPER stopped | trades ' . count($ledger['trades'])
             . ' | gross INR ' . $ledger['gross_pnl'] . ' | charges INR ' . $ledger['charges']
