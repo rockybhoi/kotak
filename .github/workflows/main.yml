@@ -4,7 +4,7 @@ on:
   push:
   pull_request:
   schedule:
-    - cron: '37 3 * * 1-5' # 09:07 Asia/Kolkata
+    - cron: "37 3 * * 1-5" # 09:07 Asia/Kolkata
   workflow_dispatch:
     inputs:
       mode:
@@ -24,7 +24,7 @@ concurrency:
 
 env:
   TZ: Asia/Kolkata
-  XDEBUG_MODE: 'off'
+  XDEBUG_MODE: "off"
 
 jobs:
   tests:
@@ -36,12 +36,8 @@ jobs:
           persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.2'
-<<<<<<< HEAD
-          extensions: curl, mbstring, openssl, zlib, pcntl
-=======
-          extensions: curl, mbstring, openssl, pcntl, posix
->>>>>>> c5fa3aa7232c0b6a2411d2c613bae487e94cc451
+          php-version: "8.2"
+          extensions: curl, mbstring, openssl, zlib, pcntl, posix
           coverage: none
       - run: bash -n .github/scripts/paper-session.sh
       - run: sh tests/run_all.sh
@@ -66,7 +62,7 @@ jobs:
           persist-credentials: false
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.2'
+          php-version: "8.2"
           extensions: curl, mbstring, openssl, zlib, pcntl
           coverage: none
       - name: Plan session and restore checkpoint
