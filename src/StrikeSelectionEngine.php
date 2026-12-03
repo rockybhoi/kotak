@@ -8,6 +8,7 @@ class StrikeSelectionEngine
     public function observe(string $token, int $ts, float $ltp, float $und): void
     {
         $h = &$this->hist[$token];
+        if ($h && $h[array_key_last($h)][0] >= $ts) return;
         $h[] = [$ts, $ltp, $und];
         if (count($h) > 90) array_shift($h);
     }
@@ -28,13 +29,20 @@ class StrikeSelectionEngine
         $actual = $ltp - $ref[1];
         $expected = $delta * ($und - $ref[2]);
         $prior = array_map(fn($r) => $r[1], array_slice($h, -11, 10));
-        return ['change' => $actual, 'expected' => $expected, 'residual' => $actual - $expected, 'broke_high' => $ltp > max($prior), 'n' => count($h)];
+        $recent = array_slice($h, -3);
+        [$a, $b, $c] = $recent;
+        $earlierMinutes = ($b[0] - $a[0]) / 60;
+        $latestMinutes = ($c[0] - $b[0]) / 60;
+        $acceleration = (($c[1] - $b[1]) / $latestMinutes - ($b[1] - $a[1]) / $earlierMinutes)
+            / (($latestMinutes + $earlierMinutes) / 2);
+        return ['acceleration' => $acceleration, 'change' => $actual, 'expected' => $expected, 'residual' => $actual - $expected, 'broke_high' => $ltp > max($prior), 'n' => count($h)];
     }
 
     // $chain: rows [symbol,token,strike,type,expiry,lot,q=>[ltp,bid,ask,volume,oi]]
     public function select(array $cfg, array $chain, float $F, int $dir, array $m, array $regime, int $ts, string $exchange, PnLCalculator $pnl): array
     {
         $type = $dir > 0 ? 'CE' : 'PE';
+        $research = ($cfg['replay_strategy'] ?? 'baseline') !== 'baseline';
         $rows = array_values(array_filter($chain, fn($r) => $r['type'] === $type));
         if (!$rows) return ['best' => null, 'cands' => [], 'reason' => 'chain empty'];
         $exps = array_values(array_unique(array_column($rows, 'expiry')));
@@ -46,24 +54,30 @@ class StrikeSelectionEngine
             $er = array_values(array_filter($rows, fn($r) => $r['expiry'] === $exp));
             $strikes = array_values(array_unique(array_column($er, 'strike')));
             sort($strikes);
-            if (count($strikes) < 3) continue;
-            $step = INF;
-            for ($i = 1; $i < count($strikes); $i++) $step = min($step, $strikes[$i] - $strikes[$i - 1]);
-            $atm = round($F / $step) * $step;
+            $step = $er[0]['grid_step'] ?? INF;
+            if (!is_finite($step) && count($strikes) < 3 && !$research) continue;
+            if (!is_finite($step)) {
+                for ($i = 1; $i < count($strikes); $i++) $step = min($step, $strikes[$i] - $strikes[$i - 1]);
+            }
+            $atm = $er[0]['grid_atm'] ?? (is_finite($step) ? round($F / $step) * $step : $F);
             $T = OptionGreeksEngine::yearsToExpiry($exp, $ts);
             $hoursLeft = $T * 365 * 24;
             $isExpiryDay = date('Y-m-d', $exp) === date('Y-m-d', $ts);
             $byStrike = [];
             foreach ($er as $r) $byStrike[(string)$r['strike']] = $r;
 
-            foreach ($cfg['eng_strike_offsets'] as $off) {
-                $k = $dir > 0 ? $atm + $off * $step : $atm - $off * $step; // + = OTM
+            $keys = $research ? $strikes : array_map(fn($off) => $atm + $dir * $off * $step, $cfg['eng_strike_offsets']);
+            foreach ($keys as $k) {
+                $off = is_finite($step) ? ($k - $atm) / ($dir * $step) : null;
                 $r = $byStrike[(string)$k] ?? null;
                 if (!$r) continue;
                 $c = ['symbol' => $r['symbol'], 'token' => $r['token'], 'strike' => $k, 'offset' => $off, 'type' => $type, 'expiry' => $exp, 'lot' => $r['lot'], 'tick' => $r['tick'] ?? null, 'expiry_day' => $isExpiryDay, 'reject' => []];
                 $q = $r['q'];
                 $ltp = $q['ltp'];
                 $c['ltp'] = $ltp;
+                $c['quote_ts'] = $q['quote_ts'] ?? null;
+                $c['volume'] = $q['volume'] ?? null;
+                $c['oi_flow'] = $r['oi_flow'] ?? null;
                 $c['ask'] = $q['ask'];
                 $c['bid_qty'] = $q['bid_qty'] ?? null;
                 $c['ask_qty'] = $q['ask_qty'] ?? null;
@@ -117,7 +131,7 @@ class StrikeSelectionEngine
                 if (($gain - $decay) < $cfg['eng_min_edge_multiple'] * $friction) $c['reject'][] = 'expected move cost+decay ko cover nahi karta';
                 if ($eNet <= 0) $c['reject'][] = 'expected net <= 0';
 
-                $c['prem'] = $this->premiumMomentum($r['token'], $ltp, $F, $g['delta'], $ts);
+                $c['prem'] = $this->premiumMomentum($r['history_key'] ?? $r['token'], $ltp, $F, $g['delta'], $ts);
                 $liq = $sp !== null ? 1 - clamp01($sp / (2 * $cfg['eng_max_spread_pct'])) : 0.7;
                 $c['score'] = ($eNet / $ltp) * $liq;
                 $out[] = $c;

@@ -37,10 +37,13 @@ function pollTelegramCommands(Telegram $tg, array $cfg, PnLCalculator $pnl, int 
                 $p = $state['position'] ?? null;
                 $health = is_file("$data/health.json") ? json_decode((string)file_get_contents("$data/health.json"), true) : null;
                 $mark = $health['mark'] ?? null;
+                $regimes = [];
+                foreach ($health['regimes'] ?? [] as $index => $label) $regimes[] = "$index $label";
                 $unrealized = $p && $mark && ($mark['trade_id'] ?? null) === PnLCalculator::tradeId($p)
                     && time() - $mark['ts'] <= $cfg['quote_max_age_sec'] ? (string)$mark['net'] : 'unavailable';
                 $tg->send('<b>Status</b> ' . date('H:i:s') . ($flags ?: ' ✅ active') . "\nMode: " . (!empty($cfg['paper_trade']) ? 'PAPER' : 'LIVE')
                     . "\nHealth: " . Telegram::esc($health['status'] ?? 'unavailable') . ' | ' . Telegram::esc($health['time'] ?? '')
+                    . ($regimes ? "\nRegimes: " . Telegram::esc(implode(" | ", $regimes)) : "")
                     . "\nUnrealized estimated net INR: " . $unrealized
                     . "\nEngine trades: " . ($state['trades'] ?? 0) . ' | consec losses: ' . ($state['consec_losses'] ?? 0)
                     . "\nEngine P&L: ₹" . ($state['engine_pnl'] ?? 0) . "\nDay net (all bots): ₹" . $pnl->dayNet()

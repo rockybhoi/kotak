@@ -8,7 +8,11 @@ class MultiIndexScanner
         foreach ($names as $name) {
             if (!$md->has($name)) continue;
             $s = $md->idx[$name];
-            if ($ts !== null && ($s['quote_ts'] === null || abs($ts - $s['quote_ts']) > $cfg['quote_max_age_sec'])) continue;
+            if ($ts !== null && ($s['quote_ts'] === null || $s['quote_ts'] > $ts || $ts - $s['quote_ts'] > $cfg['quote_max_age_sec'])) {
+                $rows[] = ['index' => $name, 'warming_up' => true, 'candles' => count($s['candles']),
+                    'score' => 0.0, 'eligible' => false, 'reasons' => [$s['quote_ts'] === null ? 'futures quote unavailable' : 'futures quote stale or future-dated']];
+                continue;
+            }
             $orb = $md->orb($name);
             $m = MomentumEngine::compute($cfg, $md->candles($name), $md->vwap($name), [
                 'orb_high' => $orb['high'] ?? null, 'orb_low' => $orb['low'] ?? null, 'pdh' => $s['pdh'], 'pdl' => $s['pdl'],
@@ -52,6 +56,7 @@ class MultiIndexScanner
                 $den += $W[$k];
             }
             $r['components'] = $comp;
+            $r['future_oi'] = $ts === null ? null : OpenInterest::trend($md->idx[$r['index']]['future_samples'], $ts, $cfg['quote_max_age_sec']);
             $r['score'] = $den > 0 ? $num / $den : 0.0;
             $tradeable = in_array($r['regime']['regime'], MarketRegimeDetector::TRADEABLE, true);
             $r['eligible'] = $tradeable && $r['regime']['direction'] !== 0 && $r['score'] >= $cfg['eng_min_opportunity'];

@@ -29,6 +29,11 @@ class ProfitProtectionEngine
         $m = $mk['und'] !== null ? ($mk['m'] ?? null) : null;
         if ($m !== null && ($ltp > $pos['entry'] || ($ts - $pos['entry_ts']) > 300)) {
             $against = ($m['kama_slope'] * $dir < -0.15) && (($m['close'] - $m['kama']) * $dir < 0) && ($m['mom10'] * $dir < 0);
+            if ($against && !empty($cfg['replay_exit_confirmed'])) {
+                $prior = $m['previous_close_signal'] ?? null;
+                $against = $prior !== null && $prior['kama_slope'] * $dir < -0.15
+                    && ($prior['close'] - $prior['kama']) * $dir < 0 && $prior['mom10'] * $dir < 0;
+            }
             if ($against) return ['action' => 'exit', 'reason' => 'momentum deterioration (kama/price/mom against)', 'pos' => $pos];
         }
 
