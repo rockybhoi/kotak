@@ -5,7 +5,7 @@ class QuoteParser
     private static function firstNum(array $q, array $keys): ?float
     {
         foreach ($keys as $k) {
-            if (isset($q[$k]) && $q[$k] !== '' && is_numeric($q[$k])) return (float)$q[$k];
+            if (isset($q[$k]) && is_numeric($q[$k]) && is_finite((float)$q[$k]) && (float)$q[$k] >= 0) return (float)$q[$k];
         }
         return null;
     }

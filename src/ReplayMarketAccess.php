@@ -3,6 +3,7 @@
 class ReplayMarketAccess
 {
     private array $snap = [];
+    private ?array $positionQuote = null;
     public int $missingQuotes = 0;
 
     public function __construct(private array $segMap = [], private ?int $maxQuoteAge = null)
@@ -12,6 +13,7 @@ class ReplayMarketAccess
     public function setSnapshot(array $line): void
     {
         $this->snap = $line['idx'] ?? [];
+        $this->positionQuote = $line['position_quote'] ?? null;
 
     }
 
@@ -27,19 +29,31 @@ class ReplayMarketAccess
         return ($this->segMap[$name] ?? 'nse_fo') === 'bse_fo' ? 'BSE' : 'NSE';
     }
 
+    public function chains(int $ts): array
+    {
+        $out = [];
+        foreach (array_keys($this->snap) as $name) $out[$name] = $this->chain($name, $ts, 0);
+        return $out;
+    }
+
     public function chain(string $name, int $ts, float $F, ?array $offsets = null): array
     {
         $out = [];
         foreach ($this->snap[$name]['ch'] ?? [] as $r) {
             $quote = self::q($r['q']);
             if ($this->maxQuoteAge !== null && !QuoteParser::fresh($quote, $ts, $this->maxQuoteAge)) continue;
-            $out[] = ['symbol' => $r['s'], 'token' => (string)$r['tk'], 'strike' => $r['k'], 'type' => $r['t'], 'expiry' => $r['e'], 'lot' => $r['l'], 'tick' => $r['tick'] ?? null, 'q' => $quote];
+            $out[] = ['symbol' => $r['s'], 'token' => (string)$r['tk'], 'strike' => $r['k'], 'type' => $r['t'], 'expiry' => $r['e'], 'lot' => $r['l'], 'tick' => $r['tick'] ?? null, 'grid_step' => $r['grid_step'] ?? null, 'grid_atm' => $r['grid_atm'] ?? null, 'q' => $quote];
         }
         return $out;
     }
 
     public function optionQuote(string $name, array $c, int $ts): ?array
     {
+        $observation = $this->positionQuote;
+        if (($observation['index'] ?? null) === $name && (string)$observation['token'] === (string)$c['token']) {
+            $q = self::q($observation['q']);
+            if ($this->maxQuoteAge === null || QuoteParser::fresh($q, $ts, $this->maxQuoteAge)) return $q;
+        }
         foreach ($this->snap[$name]['ch'] ?? [] as $r) {
             if ((string)$r['tk'] !== (string)$c['token']) continue;
             $quote = self::q($r['q']);

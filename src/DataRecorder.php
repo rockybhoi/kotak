@@ -4,6 +4,7 @@
 class DataRecorder
 {
     private string $file;
+    private ?array $lastPositionQuote = null;
 
     public function __construct(private array $cfg, ?int $ts = null)
     {
@@ -12,17 +13,65 @@ class DataRecorder
         $this->file = $dir . '/' . date('Y-m-d', $ts ?? time()) . '.jsonl';
     }
 
-    public function record(int $closeTs, array $candles, array $prevClose, array $chains, array $meta = []): void
+    public function record(int $closeTs, array $candles, array $prevClose, array $chains, array $features = []): void
     {
         $idx = [];
         foreach ($candles as $n => $c) {
             $ch = [];
             foreach ($chains[$n] ?? [] as $r) {
-                $ch[] = ['s' => $r['symbol'], 'tk' => $r['token'], 'k' => $r['strike'], 't' => $r['type'], 'e' => $r['expiry'], 'l' => $r['lot'], 'tick' => $r['tick'] ?? null, 'q' => array_filter($r['q'], fn($v) => $v !== null)];
+                $ch[] = ['s' => $r['symbol'], 'tk' => $r['token'], 'k' => $r['strike'], 't' => $r['type'], 'e' => $r['expiry'], 'l' => $r['lot'], 'tick' => $r['tick'] ?? null, 'grid_step' => $r['grid_step'] ?? null, 'grid_atm' => $r['grid_atm'] ?? null, 'q' => array_filter($r['q'], fn($v) => $v !== null)];
             }
-            $idx[$n] = ['c' => $c, 'pc' => $prevClose[$n] ?? null, 'ch' => $ch] + $meta;
+            $idx[$n] = ['c' => $c, 'pc' => $prevClose[$n] ?? null, 'ch' => $ch] + ($features[$n] ?? []);
         }
-        $row = json_encode(['ts' => $closeTs, 'idx' => $idx], JSON_THROW_ON_ERROR) . "\n";
+        $this->append(['ts' => $closeTs, 'idx' => $idx]);
+    }
+
+    public function recordPositionQuote(int $receivedAt, ?array $observation): void
+    {
+        if ($observation === null || $observation === $this->lastPositionQuote) return;
+        if (($observation['q']['quote_ts'] ?? PHP_INT_MAX) > $receivedAt) return;
+        $this->append(['ts' => $receivedAt, 'idx' => [], 'position_quote' => $observation]);
+        $this->lastPositionQuote = $observation;
+    }
+
+    public function restoreCandles(MarketDataService $md, int $now): int
+    {
+        if (!is_file($this->file)) return 0;
+        $missing = array_filter($md->idx, fn($index) => !$index['candles'] && isset($index['future_token']));
+        if (!$missing || !($stream = fopen($this->file, 'rb'))) return 0;
+        $last = [];
+        $count = 0;
+        try {
+            while (($raw = fgets($stream)) !== false) {
+                $row = json_decode($raw, true);
+                if (!is_int($row['ts'] ?? null) || $row['ts'] > $now) continue;
+                foreach ($row['idx'] ?? [] as $name => $record) {
+                    if (!isset($missing[$name]) || (string)($record['future_token'] ?? '') !== (string)$missing[$name]['future_token']) continue;
+                    $c = $record['c'] ?? [];
+                    $t = $c['t'] ?? null;
+                    if (!is_int($t) || $t % 60 !== 0 || $t <= ($last[$name] ?? 0) || $t + 60 > $row['ts'] ||
+                        date('Y-m-d', $t) !== date('Y-m-d', $now) || date('H:i', $t) < '09:15' || date('H:i', $t) >= '15:30') continue;
+                    $prices = array_intersect_key($c, array_flip(['o', 'h', 'l', 'c']));
+                    if (count($prices) !== 4 || count(array_filter($prices, fn($p) => is_numeric($p) && is_finite((float)$p) && $p > 0)) !== 4 ||
+                        $c['h'] < max($prices) || $c['l'] > min($prices)) continue;
+                    // OHLC can seed indicators. Aggregate OHLC cannot reconstruct exchange VWAP.
+                    $c['v'] = null;
+                    $md->ingestCandle($name, $c, $record['pc'] ?? null);
+                    $last[$name] = $t;
+                    $count++;
+                }
+            }
+        } finally {
+            fclose($stream);
+        }
+        foreach ($last as $name => $t) $md->idx[$name]['quote_ts'] = null;
+        $md->clearFlags();
+        return $count;
+    }
+
+    private function append(array $data): void
+    {
+        $row = json_encode($data, JSON_THROW_ON_ERROR) . "\n";
         if (@file_put_contents($this->file, $row, FILE_APPEND | LOCK_EX) !== strlen($row)) {
             throw new RuntimeException('Could not append market snapshot.');
         }

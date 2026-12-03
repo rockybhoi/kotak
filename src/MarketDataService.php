@@ -18,7 +18,7 @@ class MarketDataService
             'prev_close' => null, 'day_open' => null, 'day_high' => null, 'day_low' => null,
             'last_cum_vol' => null, 'pv' => 0.0, 'vol' => 0.0, 'tp_sum' => 0.0, 'tp_n' => 0,
             'has_volume' => false, 'closed_flag' => false, 'last_close_ts' => null,
-            'pdh' => null, 'pdl' => null, 'quote_ts' => null,
+            'pdh' => null, 'pdl' => null, 'quote_ts' => null, 'future_samples' => [],
         ];
     }
 
@@ -41,6 +41,11 @@ class MarketDataService
         }
         $this->clearFlags();
         return true;
+    }
+
+    public function observeFuture(string $name, array $quote): void
+    {
+        $this->idx[$name]['future_samples'] = OpenInterest::observe($this->idx[$name]['future_samples'], $quote);
     }
 
     public function has(string $name): bool

@@ -23,10 +23,11 @@ $cfg['calendar_from'] = '2026-12-01';
 $cfg['calendar_through'] = '2026-12-31';
 $cfg['market_holidays'] = ['2026-12-25'];
 $root = dirname($cfg['data_folder']);
-$created = '2026-12-02T03:37:00Z';
+$created = '2026-12-02T03:17:00Z';
 $window = fn($phase, $when) => paperActionsWindow($cfg, $phase, $created, strtotime($when));
 checkCloud('morning and afternoon trade in separate IST windows',
-    $window('morning', '2026-12-02 09:07') === '12:03:00'
+    $window('morning', '2026-12-02 08:47') === '12:03:00'
+    && $window('morning', '2026-12-02 08:44') === null
     && $window('morning', '2026-12-02 12:03') === null
     && $window('afternoon', '2026-12-02 12:03') === '15:30:00'
     && $window('afternoon', '2026-12-02 15:27') === null);

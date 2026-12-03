@@ -6,11 +6,11 @@ The workflow is `.github/workflows/main.yml` (**Kotak paper trading**). After de
 
 | Event | Asia/Kolkata | UTC |
 | --- | --- | --- |
-| Weekday schedule | 09:07 | 03:37 |
+| Weekday schedule | 08:47 | 03:17 |
 | Morning checkpoint | 12:03 | 06:33 |
 | Afternoon cutoff and summary | 15:30 | 10:00 |
 
-Each market job has a 220-minute limit. The afternoon job starts after the morning checkpoint is available and can resume an open paper position from it. Each runner authenticates for its own phase. The engine, recorder, and Telegram handler share that authentication and market-data process on the runner. Expect a monitoring and recording gap during the handoff. GitHub can delay or drop schedules, and a run queued into another IST day skips. A same-day run that first starts after 12:03 may still run the afternoon phase if prior state is safe. New afternoon starts stop at 15:27. Exchange holidays and calendar coverage are checked before broker login. The checked-in calendar covers December 2026. Verify and update it before January. [GitHub job limits](https://docs.github.com/en/actions/reference/limits) and [Scheduled workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+Each market job has a 220-minute limit. The afternoon job starts after the morning checkpoint is available and can resume an open paper position from it. Each runner authenticates for its own phase. The engine, recorder, and Telegram handler share that authentication and market-data process on the runner. The earlier dispatch leaves 28 minutes before the regular market open for runner setup, checks, authentication, and the instrument download. Expect a monitoring and recording gap during the handoff. GitHub can delay or drop schedules, and a run queued into another IST day skips. A same-day run that first starts after 12:03 may still run the afternoon phase if prior state is safe. New afternoon starts stop at 15:27. Exchange holidays and calendar coverage are checked before broker login. The checked-in calendar covers December 2026. Verify and update it before January. [GitHub job limits](https://docs.github.com/en/actions/reference/limits) and [Scheduled workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 ### One-time repository setup
 
@@ -48,6 +48,37 @@ try {
 The exported `logs/daily_ledger_YYYY-MM-DD.json` contains daily P&L. Export multiple completed days to a private directory and run `php backtest.php --dir=PATH_TO_SNAPSHOTS`. Each export uses a fresh destination. Copy the extracted `data/snapshots` files into one private directory for the backtest.
 
 **Paper only.** Kotak documents static IP validation for place, modify, and cancel order APIs from 1 April 2026. The order session must be created from the whitelisted IP. Kotak lists login and data APIs as exempt from order IP validation. Standard hosted runners use dynamic shared egress. Real-money execution remains disabled, and authenticated hosted market-data access still needs a paper smoke test with the configured account. [Kotak static IP and Algo ID requirements](https://www.kotakneo.com/platform/kotak-neo-trade-api/static-ip-details/) and [GitHub runner networking](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+
+## OI and multi-index research
+
+The running paper service continues to use the baseline entry and exit rules. The alternatives are replay-only. Entry windows, minimum warm-up, slippage, stop limits, daily limits, and the kill switch retain their existing settings.
+
+```powershell
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --compare --json=comparison.json
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --from=2026-12-03 --to=2026-12-03 --symbol=SENSEX26D0384100PE
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --set=replay_strategy=combined --set=replay_exit_confirmed=true
+```
+
+The comparison runs the same chronological split and execution assumptions for baseline, accelerating price action, futures OI confirmation, premium acceleration and liquidity, and combined evidence. The research modes evaluate executable candidates across the recorded indices and strike windows. The two-close exit experiment applies only to discretionary momentum deterioration. Hard stops, targets, structural invalidation, holding-time limits, and scheduled exits still run first. Export comparison JSON for per-index and per-regime metrics, trade counts, charges, drawdown and decision latency.
+
+Decisions include the instrument, expiry, market regime, structure levels, modeled Greeks, quote age, candle-close latency, and exact rejection reasons. The end-of-session decision log summarizes the frequency of rejections and the highest model-reward rejection per index. Model reward is a scenario estimate. Polling and startup timing are logged independently of signal timestamps. The opening strategy still needs completed candles and the entry window still starts at 09:45 IST. Late runner or instrument initialization can delay that further.
+
+OI data comes from timestamped quotes when the broker supplies it. The cached quote probe shows `open_int` on one futures quote. Coverage and independent OI update times are unverified across venues. `last_volume` is excluded from cumulative volume because Kotak's REST and SDK descriptions differ. Missing, stale, unchanged, and non-comparable observations are distinguished. Buildup and unwinding labels describe futures price/OI co-movement. Option premium/OI co-movement is separately recorded and cannot identify buyers or sellers. PCR and concentration changes cover matched near-ATM strikes in each sampled expiry. They are partial-chain measures that can vary with coverage. Large call or put concentrations indicate levels to watch. [Kotak REST quotes](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/market-data-apis/quotes.md) and [Kotak SDK quote fields](https://github.com/Kotak-Neo/kotak-neo-python/blob/main/docs/functions/market_data/quotes.md).
+
+### Paper runtime and recording
+
+The paper engine still uses the baseline entry and exit logic. It rechecks both quote timestamps, risk controls, and shutdown state before submitting a simulated entry. Option strike-grid metadata comes from the instrument master, so missing quotes no longer change the inferred spacing of live strikes. Setup labels describe available evidence for review and leave the entry rules intact.
+
+The recorder saves timestamped futures, closed candles, option-chain data, and separate quotes for any open position, including a strike outside the current scan window. Replay consumes those position quotes for exit handling independently of candidate selection. Decisions and fills remain in the encrypted checkpoint alongside the snapshots. When an index has no restored candle state, the engine can seed indicators from completed candles for the same date and futures token. This does not create a fresh quote or reconstruct VWAP from missing ticks. An offline `--symbol` trace adds later observed premiums under `post_session_only`. Those samples are unavailable to the entry decision and do not establish executable fills.
+
+Telegram startup reports available and unavailable masters. `/status` shows the last evaluated regimes, and the end-of-session message includes the most frequent rejection by index when available. Fresh market data can arrive late at the open. The process waits without entering while the broker responds and the feed is stale. It reports a failed session if fresh underlying data never arrives. The strategy still requires a completed-candle warm-up. Independently confirmed reversals and new exit parameters need comparable historical or forward paper evidence before activation.
+
+### 3 December 2026 SENSEX case
+
+The cached 1 December BSE master identifies the contract as `SENSEX26D0384100PE` on `bse_fo`, token `823984`, expiry 3 December 2026 and lot size 20. The older scanner accepted NSE instrument codes only. The BSE file uses `IF` and `IO`, and the old cache contains an empty SENSEX entry. The current parser accepts the BSE codes and aliases, rebuilds the old cache, and reports why a market is unavailable. [BSE derivatives instrument codes](https://www.bseindia.com/markets/MarketInfo/DownloadAttach.aspx?attachedId=e29aaba3-ce0b-437b-b2d6-29992a9f11b3&id=20220812-47#page=2).
+
+Kotak's published quote for the contract shows a 306.15 opening premium and 730.10 at 15:30 IST on **2 December**, the session before expiry. That is evidence of a similar move on 2 December. The documented 3 December Actions dispatch skipped the engine and produced no artifacts. The workspace had no timestamped bid, ask, futures or OI recording for either day's move. Replay could therefore establish neither the first eligible signal nor any simulated fill or net P&L. At a hypothetical premium of 300, one lot would cost 6,000 before friction, within the configured 8,500 premium cap and 10,000 exposure ceiling. Executable price, spread, depth, stop risk, elapsed expiry time, and remaining daily risk still govern eligibility. [Kotak contract snapshot](https://www.kotakneo.com/futures-and-options/index-options/bse-sensex-84100-pe/?expiry=03-DEC-2026) and [3 December Actions run](https://github.com/RockyBhoi/kotak/actions/runs/47029919909).
+
 
 ## Start and stop on Windows
 

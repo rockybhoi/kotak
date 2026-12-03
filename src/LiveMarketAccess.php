@@ -6,6 +6,7 @@ class LiveMarketAccess
     private array $futTok = [];     // name => token
     private bool $probed = false;
     private array $chainCache = [];
+    private array $quoteStatus = [];
 
     public function __construct(private MarketDataBroker $api, private array $cfg, private InstrumentMasterService $master, private MarketDataService $md, private TradingLogger $log, private array $names)
     {
@@ -28,16 +29,38 @@ class LiveMarketAccess
         $bySeg = [];
         foreach ($this->names as $n) if (isset($this->futTok[$n])) $bySeg[$this->master->segmentOf($n)][$n] = $this->futTok[$n];
         foreach ($bySeg as $seg => $map) {
-            $raw = $this->api->getQuotes($seg, array_values($map), 'all');
+            try {
+                $raw = $this->api->getQuotes($seg, array_values($map), 'all');
+            } catch (RuntimeException $e) {
+                if (in_array($e->getCode(), [401, 403, 429], true)) throw $e;
+                if (($this->quoteStatus[array_key_first($map)] ?? null) !== 'segment quote request failed') {
+                    $this->log->info("Index quotes unavailable for {$seg}: quote request failed.");
+                }
+                foreach ($map as $n => $token) $this->quoteStatus[$n] = 'segment quote request failed';
+                continue;
+            }
             foreach ($map as $n => $tok) {
-                if (!isset($raw[(string)$tok])) continue;
+                $reason = null;
+                if (!isset($raw[(string)$tok])) {
+                    $reason = 'futures token missing in quote response';
+                } else {
+                    $p = QuoteParser::parse($raw[(string)$tok]);
+                    if (($p['ltp'] ?? 0) <= 0) $reason = 'futures price unavailable';
+                    elseif ($p['quote_ts'] === null) $reason = 'futures timestamp unavailable';
+                    elseif (!QuoteParser::fresh($p, $ts + (int)(microtime(true) - $started), $this->cfg['quote_max_age_sec'])) $reason = 'futures quote stale or future-dated';
+                }
+                if (($this->quoteStatus[$n] ?? null) !== $reason) {
+                    $this->log->info("Index {$n}: " . ($reason ?? 'fresh futures quotes resumed'));
+                }
+                $this->quoteStatus[$n] = $reason;
+                if ($reason !== null) continue;
                 $p = QuoteParser::parse($raw[(string)$tok]);
                 if (!$this->probed) {
                     $this->probed = true; // pehli baar raw field names save karo: kaunsi fields mil rahi hain verify karne ke liye
                     @file_put_contents($this->cfg['data_folder'] . '/field_probe.json', json_encode(['index_future_keys' => array_keys($raw[(string)$tok]), 'parsed' => $p], JSON_PRETTY_PRINT));
                 }
-                if (!QuoteParser::fresh($p, $ts + (int)(microtime(true) - $started), $this->cfg['quote_max_age_sec'])) continue;
                 $this->md->ingest($n, $p['quote_ts'], $p['ltp'], $p['volume'], $p['prev_close']);
+                $this->md->observeFuture($n, $p);
                 $out[$n] = $p;
             }
         }
@@ -70,7 +93,9 @@ class LiveMarketAccess
             $atm = round($F / $step) * $step;
             $lo = $atm - (max(array_map('abs', $offsets)) + 1) * $step;
             $hi = $atm + (max(array_map('abs', $offsets)) + 1) * $step;
-            foreach ($er as $o) if ($o['strike'] >= $lo && $o['strike'] <= $hi) $rows[] = $o;
+            foreach ($er as $o) {
+                if ($o['strike'] >= $lo && $o['strike'] <= $hi) $rows[] = $o + ['grid_step' => $step, 'grid_atm' => $atm];
+            }
         }
         if (!$rows) return [];
         $raw = $this->api->getQuotes($this->master->segmentOf($name), array_column($rows, 'token'), 'all');

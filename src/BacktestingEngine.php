@@ -19,7 +19,7 @@ class BacktestingEngine
     // Ek din replay. Return [trades, skips(reason=>count), candlesSeen]
     public static function runDay(array $cfg, array $lines): array
     {
-        if (!$lines) return ['trades' => [], 'skips' => [], 'minutes' => 0, 'unresolved' => 0, 'missing_quotes' => 0];
+        if (!$lines) return ['trades' => [], 'skips' => [], 'minutes' => 0, 'unresolved' => 0, 'missing_quotes' => 0, 'candidate_trace' => []];
         $cfg['paper_trade'] = true;
         $cfg['data_folder'] = sys_get_temp_dir() . '/bt_' . getmypid();
         $cfg['log_folder'] = $cfg['data_folder'];
@@ -37,16 +37,24 @@ class BacktestingEngine
         $lastCandle = [];
         foreach ($lines as $line) {
             $ts = (int)$line['ts'];
+            $closed = false;
             foreach ($line['idx'] as $n => $x) {
                 if (!isset($x['c']['t']) || $x['c']['t'] + 60 > $ts || $x['c']['t'] <= ($lastCandle[$n] ?? 0)) continue;
                 $lastCandle[$n] = $x['c']['t'];
+                $closed = true;
                 if (!$md->has($n)) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
                 $md->ingestCandle($n, $x['c'], $x['pc'] ?? null);
+                $md->setPrevDayLevels($n, $x['pdh'] ?? null, $x['pdl'] ?? null);
+                if (isset($x['fq']) && QuoteParser::fresh($x['fq'], $ts, $cfg['quote_max_age_sec'])) {
+                    $md->observeFuture($n, $x['fq']);
+                    $md->idx[$n]['quote_ts'] = $x['fq']['quote_ts'];
+                    $md->idx[$n]['ltp'] = $x['fq']['ltp'];
+                }
             }
             $md->clearFlags();
             $access->setSnapshot($line);
             $engine->manage($ts);
-            $engine->onCandleClose($ts);
+            if ($closed) $engine->onCandleClose($ts, isset($cfg['replay_symbol']) ? $access->chains($ts) : null);
         }
         $last = end($lines);
         // End-of-file can be caused by a recorder outage. Preserve unresolved positions in the report.
@@ -54,10 +62,11 @@ class BacktestingEngine
             $engine->forceExit('end of session', (int)$last['ts']);
         }
 
-        $skips = [];
+        $skips = $trace = [];
         foreach ($log->mem as $m) {
             if ($m[0] !== '{') continue;
             $j = json_decode($m, true);
+            if (isset($cfg['replay_symbol']) && ($j['type'] ?? '') === 'candidate' && ($j['symbol'] ?? '') === $cfg['replay_symbol']) $trace[] = $j;
             if (($j['type'] ?? '') === 'skip') {
                 $k = explode(':', (string)$j['WHY_SKIP'])[0] . (isset(explode(':', (string)$j['WHY_SKIP'])[1]) ? ':' . trim(explode(':', (string)$j['WHY_SKIP'])[1]) : '');
                 $k = preg_replace('/[0-9.]+/', '#', substr($k, 0, 70));
@@ -65,10 +74,39 @@ class BacktestingEngine
             }
         }
         arsort($skips);
+        if ($trace) $trace = self::annotateAfterSession($trace, $lines, (int)$cfg['eng_expected_hold_min'] * 60, $cfg['quote_max_age_sec']);
         $trades = $engine->trades;
         foreach ($trades as &$t) $t['date'] = date('Y-m-d', $t['entry_ts']);
         unset($t);
-        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count($lines), 'unresolved' => (int)($engine->position() !== null), 'missing_quotes' => $access->missingQuotes];
+        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count(array_filter($lines, fn($line) => !empty($line['idx']))), 'unresolved' => (int)($engine->position() !== null), 'missing_quotes' => $access->missingQuotes, 'candidate_trace' => $trace];
+    }
+
+    private static function annotateAfterSession(array $trace, array $lines, int $horizon, int $maxAge): array
+    {
+        $symbol = $trace[0]['symbol'];
+        $laterQuotes = [];
+        foreach ($lines as $line) {
+            foreach ($line['idx'] as $name => $index) {
+                foreach ($index['ch'] ?? [] as $contract) {
+                    if ($contract['s'] !== $symbol || !QuoteParser::fresh($contract['q'], $line['ts'], $maxAge)) continue;
+                    $laterQuotes[$name][$contract['e']][$line['ts']] = $contract['q']['ltp'];
+                }
+            }
+        }
+        foreach ($trace as &$row) {
+            $later = [];
+            foreach ($laterQuotes[$row['index']] ?? [] as $expiry => $quotes) {
+                if (date('Y-m-d', $expiry) !== $row['expiry']) continue;
+                foreach ($quotes as $receivedAt => $price) {
+                    if ($receivedAt > $row['ts'] && $receivedAt <= $row['ts'] + $horizon) $later[$receivedAt] = $price;
+                }
+            }
+            $row['post_session_only'] = $later ? ['samples' => count($later), 'first_observed_ts' => min(array_keys($later)),
+                'last_observed_ts' => max(array_keys($later)), 'min_observed_premium' => min($later),
+                'max_observed_premium' => max($later)] : null;
+        }
+        unset($row);
+        return $trace;
     }
 
     public static function metrics(array $trades): array
@@ -98,6 +136,8 @@ class BacktestingEngine
             'profit_factor' => $gl > 0 ? round($gw / $gl, 2) : null, 'expectancy' => round(array_sum($nets) / $n, 2),
             'total_net' => round(array_sum($nets), 2), 'gross' => round(array_sum(array_column($trades, 'gross')), 2), 'charges' => round(array_sum(array_column($trades, 'charges')), 2),
             'max_drawdown' => round($dd, 2), 'max_consec_losses' => $maxConsec,
+            'avg_signal_latency_sec' => count(array_column($trades, 'signal_latency_sec'))
+                ? round(array_sum(array_column($trades, 'signal_latency_sec')) / count(array_column($trades, 'signal_latency_sec')), 2) : null,
             'avg_hold_min' => round(array_sum(array_map(fn($t) => ($t['exit_ts'] - $t['entry_ts']) / 60, $trades)) / $n, 1),
         ];
     }
@@ -137,7 +177,7 @@ class BacktestingEngine
     {
         ksort($days);
         $dates = array_keys($days);
-        $all = [];
+        $all = $trace = [];
         $skips = [];
         $unresolved = $missingQuotes = 0;
         foreach ($days as $d => $lines) {
@@ -145,6 +185,7 @@ class BacktestingEngine
             $unresolved += $r['unresolved'];
             $missingQuotes += $r['missing_quotes'];
             $all = array_merge($all, $r['trades']);
+            $trace = array_merge($trace, $r['candidate_trace']);
             foreach ($r['skips'] as $k => $v) $skips[$k] = ($skips[$k] ?? 0) + $v;
         }
         arsort($skips);
@@ -161,7 +202,7 @@ class BacktestingEngine
             $folds[] = ['days' => $fd, 'm' => self::metrics(array_values(array_filter($all, fn($t) => in_array($t['date'], $fd, true))))];
         }
         return [
-            'days' => $nd, 'unresolved' => $unresolved, 'missing_quotes' => $missingQuotes, 'overall' => self::metrics($all), 'in_sample' => ['days' => $isDates, 'm' => self::metrics($is)], 'out_of_sample' => ['days' => $oosDates, 'm' => self::metrics($oos)],
+            'days' => $nd, 'candidate_trace' => $trace, 'unresolved' => $unresolved, 'missing_quotes' => $missingQuotes, 'overall' => self::metrics($all), 'in_sample' => ['days' => $isDates, 'm' => self::metrics($is)], 'out_of_sample' => ['days' => $oosDates, 'm' => self::metrics($oos)],
             'folds' => $folds,
             'by_index' => self::breakdown($all, fn($t) => $t['index']), 'by_regime' => self::breakdown($all, fn($t) => $t['regime']),
             'by_hour' => self::breakdown($all, fn($t) => date('H', $t['entry_ts']) . 'h'),

@@ -55,7 +55,30 @@ class EntrySignalEngine
             if ($c['pass']) $num += $c['w'];
         }
         $conf = $den > 0 ? $num / $den : 0.0;
+        $mode = $cfg['replay_strategy'] ?? 'baseline';
+        $future = $row['future_oi'] ?? [];
+        $oiAligned = ($future['status'] ?? '') === 'changed' &&
+            ($future['price_change'] ?? 0) * $dir > 0;
+        $premiumAligned = $p !== null && $p['change'] > 0 && $p['broke_high'] &&
+            ($p['acceleration'] ?? 0) > 0 && $cand['spread_known'] && $liqOk;
+        $setups = [];
+        if (($m['orb_state'] ?? 0) === $dir && $aligned) $setups[] = $dir > 0 ? 'opening range breakout' : 'opening range breakdown';
+        if ($pull && $aligned) $setups[] = 'pullback continuation';
+        if ($aligned && $checks['accel']['pass']) $setups[] = 'directional continuation';
+        if ($oiAligned && $aligned) $setups[] = $future['pattern'] ?? 'futures OI-confirmed momentum';
+        if ($premiumAligned && $aligned) $setups[] = 'premium breakout';
+        if (($cand['expiry_day'] ?? false) && $aligned && $checks['accel']['pass']) $setups[] = 'expiry-day directional momentum';
+        $evidence = match ($mode) {
+            'baseline' => true,
+            'price' => $checks['accel']['pass'],
+            'oi' => $oiAligned,
+            'premium' => $premiumAligned,
+            'combined' => $checks['accel']['pass'] && ($oiAligned || $premiumAligned),
+            default => throw new InvalidArgumentException('Unknown replay strategy'),
+        };
+        if (!$evidence) $hardFail[] = $mode . ' evidence unavailable or unconfirmed';
         $go = !$hardFail && $conf >= $cfg['eng_min_confidence'];
-        return ['go' => $go, 'confidence' => round($conf, 3), 'checks' => $checks, 'hard_fail' => $hardFail, 'rr' => round($rr, 2)];
+        return ['go' => $go, 'confidence' => round($conf, 3), 'checks' => $checks, 'hard_fail' => $hardFail,
+            'oi_aligned' => $oiAligned, 'premium_aligned' => $premiumAligned, 'setups' => $setups, 'rr' => round($rr, 2)];
     }
 }

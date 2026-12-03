@@ -12,7 +12,7 @@ function paperActionsWindow(array $cfg, string $phase, string $createdAt, int $n
     if (!regularMarketDay($cfg, $now)) return null;
     $time = date('H:i:s', $now);
     return match ($phase) {
-        'morning' => $time >= '09:00:00' && $time < '12:03:00' ? '12:03:00' : null,
+        'morning' => $time >= '08:45:00' && $time < '12:03:00' ? '12:03:00' : null,
         'afternoon' => $time >= '12:03:00' && $time < '15:27:00' ? '15:30:00' : null,
         default => throw new RuntimeException('Unknown paper session.'),
     };

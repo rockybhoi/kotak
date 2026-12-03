@@ -3,6 +3,7 @@
 class TradeMonitor
 {
     public ?array $mark = null;
+    public ?array $positionQuote = null;
     public function __construct(
         private array $cfg,
         private object $access,          // optionQuote(), exchange()
@@ -15,10 +16,12 @@ class TradeMonitor
     public function manage(MarketDataService $md, array $lastM, int $ts): ?array
     {
         $this->mark = null;
+        $this->positionQuote = null;
         $pos = $this->risk->st['position'];
         if ($pos === null) return null;
         $name = $pos['index'];
         $q = $this->access->optionQuote($name, $pos, $ts);
+        if ($q !== null) $this->positionQuote = ['index' => $name, 'token' => $pos['token'], 'q' => $q];
         $und = $md->ltp($name);
         if (($this->cfg['eng_require_book_fill'] ?? false) && ($q === null || ($q['bid_qty'] ?? 0) < $pos['qty'] || QuoteParser::spreadPct($q) === null)) return null;
 

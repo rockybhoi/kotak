@@ -49,6 +49,7 @@ $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names
 $t = strtotime("$day 09:15:00"); $end = strtotime("$day 12:30:00");
 $sigma = 9.0 / sqrt(30); // per 2s step (1-min sigma 9)
 $F = 24000.0; $nCandles = 0;
+$fallback = null;
 ob_start();
 while ($t < $end) {
     $m = ($t - strtotime("$day 09:15:00")) / 60;
@@ -57,6 +58,9 @@ while ($t < $end) {
     $api->F = $F; $api->ts = $t;
     $access->refreshIndices($t);
     if ($md->anyNewClose()) { $md->clearFlags(); $engine->onCandleClose($t); $nCandles++; }
+    if ($fallback === null && $engine->position() !== null) {
+        $fallback = [$t, $md->idx['NIFTY'], $access->chain('NIFTY', $t, $F)];
+    }
     $engine->manage($t);
     $t += 2;
 }
@@ -79,4 +83,47 @@ $sumNet = array_sum(array_column($exits, 'net'));
 check('shared ledger net == sum of exits (accounting consistent)', abs($led['net_pnl'] - $sumNet) < 0.01 && count($led['trades']) === count($exits));
 check('paper entries submit buy limits and protective SL limits', count(array_filter($api->orders, fn($o) => strpos($o, 'B L') === 0)) >= 1 && count(array_filter($api->orders, fn($o) => strpos($o, 'S SL') === 0)) >= 1);
 check('no position left in persisted state', json_decode(file_get_contents("{$cfg['data_folder']}/engine_state.json"), true)['position'] === null);
+if ($fallback !== null) {
+    [$signalTs, $series, $chain] = $fallback;
+    $fixtureAccess = new class($chain) {
+        public function __construct(private array $rows) {}
+        public function chain($name, $ts, $F): array { return $name === 'SENSEX' ? $this->rows : []; }
+        public function exchange($name): string { return 'NSE'; }
+    };
+    foreach (['baseline', 'oi', 'expired', 'shutdown'] as $profile) {
+        $fixtureCfg = array_replace($cfg, ['replay_strategy' => $profile === 'baseline' ? 'baseline' : 'oi']);
+        $fixtureLog = new TradingLogger($fixtureCfg, $profile, true);
+        $fixtureMd = new MarketDataService($fixtureCfg);
+        $fixtureMd->idx['NIFTY'] = $series;
+        $fixtureMd->idx['SENSEX'] = $series;
+        $fixtureMd->idx['SENSEX']['prev_close'] = $series['ltp'] - 1;
+        $dir = $entries && str_ends_with($engine->trades[0]['symbol'], 'PE') ? -1 : 1;
+        $fixtureMd->idx['SENSEX']['future_samples'] = [
+            ['quote_ts' => $signalTs - 60, 'ltp' => $series['ltp'] - $dir, 'oi' => 200.0],
+            ['quote_ts' => $signalTs, 'ltp' => $series['ltp'], 'oi' => 210.0],
+        ];
+        $fixturePnl = new PnLCalculator($fixtureCfg, false);
+        $fixtureRisk = new RiskManagementEngine($fixtureCfg, $fixturePnl);
+        $fixtureExec = new OrderExecutionService($fixtureCfg, null, $fixtureLog);
+        $fixtureEngine = new TradingEngine($fixtureCfg, $fixtureMd, $fixtureAccess, $fixtureExec, $fixtureRisk, $fixturePnl, $fixtureLog, ['NIFTY', 'SENSEX']);
+        $entryTime = match ($profile) {
+            'expired' => fn() => $signalTs + $cfg['quote_max_age_sec'] + 1,
+            'shutdown' => fn() => null,
+            default => null,
+        };
+        $fixtureEngine->onCandleClose($signalTs, null, $entryTime);
+        check("{$profile}: correct entry outcome after index ranking and final entry guard",
+            $profile === 'oi' ? ($fixtureEngine->position()['index'] ?? '') === 'SENSEX' : $fixtureEngine->position() === null);
+    }
+}
+$oi = [];
+foreach ([[0, 100, 100], [60, 101, 110], [120, 102, 130]] as [$offset, $ltp, $interest]) {
+    $oi = OpenInterest::observe($oi, ['quote_ts' => $t + $offset, 'ltp' => $ltp, 'oi' => $interest]);
+}
+$flow = OpenInterest::trend($oi, $t + 120, 30);
+check('OI uses causal changes, velocity and acceleration and marks stale samples',
+    $flow['delta'] === 20 && $flow['per_minute'] == 20 && $flow['acceleration'] == 10 &&
+    $flow['pattern'] === 'possible_long_buildup' && OpenInterest::trend($oi, $t + 151, 30)['status'] === 'stale_quote');
+$oi = OpenInterest::observe($oi, ['quote_ts' => $t + 180, 'ltp' => 103, 'oi' => null]);
+check('a missing current OI sample does not reuse old OI', OpenInterest::trend($oi, $t + 180, 30)['status'] === 'missing');
 echo "\n$ok passed, $bad failed\n"; exit($bad ? 1 : 0);
