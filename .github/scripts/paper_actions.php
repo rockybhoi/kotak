@@ -90,9 +90,9 @@ function paperActionsPack(string $path, string $identity, string $day, int $exit
     atomicWrite($path, $iv . $tag . $cipher);
 }
 
-function paperActionsRestore(string $path, string $identity, string $root, ?string $today = null): string
+function paperActionsRestore(string $path, string $identity, string $root, ?string $today = null, ?string $recoverRun = null): string
 {
-    if (!preg_match('/^kotak-paper-v1-state-(\d{4}-\d{2}-\d{2})-(morning|afternoon)-\d+-\d+$/D', $identity, $m)) {
+    if (!preg_match('/^kotak-paper-v1-state-(\d{4}-\d{2}-\d{2})-(morning|afternoon)-(\d+)-\d+$/D', $identity, $m)) {
         throw new RuntimeException('Invalid checkpoint identity.');
     }
     $box = is_file($path) && filesize($path) <= 96 * 1024 * 1024 ? file_get_contents($path) : false;
@@ -113,6 +113,14 @@ function paperActionsRestore(string $path, string $identity, string $root, ?stri
         }
     }
     if ($today !== null && $m[1] > $today) throw new RuntimeException('Checkpoint is dated in the future.');
+    if ($recoverRun !== null) {
+        $health = json_decode(base64_decode($saved['files']['data/health.json'] ?? '', true), true);
+        $finalTime = strtotime($health['time'] ?? '');
+        if ($m[1] !== $today || $m[2] !== 'morning' || $m[3] !== $recoverRun ||
+            ($health['checkpoint_ready'] ?? null) !== true || !$finalTime || date('Y-m-d', $finalTime) !== $today) {
+            throw new RuntimeException('Afternoon recovery requires a finalized morning checkpoint from this trading day and workflow run.');
+        }
+    }
     foreach ($saved['files'] as $file => $encoded) {
         if ($today !== null && ($file === 'data/health.json' || ($m[1] !== $today &&
             ((str_starts_with($file, 'logs/') && !str_starts_with($file, 'logs/daily_ledger_')) ||
@@ -123,7 +131,7 @@ function paperActionsRestore(string $path, string $identity, string $root, ?stri
         atomicWrite($target, base64_decode($encoded, true));
     }
     if ($m[1] !== $today) return 'prior';
-    if ($saved['exit_code'] !== 0 || isset($saved['files']['data/cloud_shutdown']) &&
+    if (($saved['exit_code'] !== 0 && $recoverRun === null) || isset($saved['files']['data/cloud_shutdown']) &&
         base64_decode($saved['files']['data/cloud_shutdown'], true) === $today) return 'halted';
     return $m[2];
 }
@@ -146,10 +154,20 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
                 paperActionsPack($argv[2], $argv[3], $argv[4], (int)$argv[5], $root);
                 break;
             case 'restore':
-                echo paperActionsRestore($argv[2], $argv[3], $root, $argv[4]);
+                echo paperActionsRestore($argv[2], $argv[3], $root, $argv[4], $argv[5] ?? null);
                 break;
             case 'unpack':
                 paperActionsRestore($argv[2], $argv[3], $argv[4]);
+                break;
+            case 'notify':
+                $telegram = new Telegram(['telegram_token' => getenv('TELEGRAM_BOT_TOKEN'),
+                    'telegram_chat_id' => getenv('TELEGRAM_CHAT_ID')]);
+                $message = getenv('PAPER_PHASE') === 'afternoon' &&
+                    (getenv('PAPER_PREPARE_RESULT') === 'failure' || getenv('PAPER_CHECK_RESULT') === 'failure')
+                    ? 'PAPER afternoon blocked. Morning checkpoint or trading-day risk state could not be verified.'
+                    : 'PAPER workflow phase failed. Review its state before restarting.';
+                $link = (string)getenv('GITHUB_SERVER_URL') . '/' . getenv('GITHUB_REPOSITORY') . '/actions/runs/' . getenv('GITHUB_RUN_ID');
+                if (!$telegram->send(Telegram::esc($message . "\n" . $link))) throw new RuntimeException('Telegram delivery failed.');
                 break;
             default:
                 throw new RuntimeException('Unknown paper workflow command.');

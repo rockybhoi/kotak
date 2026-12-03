@@ -68,6 +68,11 @@ file_put_contents("$root/source/data/snapshots/{$day}.jsonl", "sample quote\n");
 file_put_contents("$root/source/logs/daily_ledger_{$day}.json", '{"net_pnl":42}');
 file_put_contents("$root/source/logs/console_{$day}.log", 'private console');
 $box = "$root/checkpoint.bin";
+$quote = ['ltp' => 90.5, 'oi' => 550, 'volume' => 400, 'bid' => 90.4, 'ask' => 90.6, 'bid_qty' => 20, 'ask_qty' => 40];
+$snapshot = json_encode(['ts' => strtotime("$day 11:58"), 'idx' => ['SENSEX' => ['ch' => [['q' => $quote]]]]], JSON_THROW_ON_ERROR) . "\n";
+$decisions = "{\"type\":\"candidate\",\"reason\":\"spread too wide\"}\n{\"type\":\"exit\",\"net\":42}\n";
+file_put_contents("$root/source/data/snapshots/{$day}.jsonl", $snapshot);
+file_put_contents("$root/source/logs/decisions_{$day}.jsonl", $decisions);
 paperActionsPack($box, $state, $day, 0, "$root/source");
 checkCloud('encryption hides paper position and console data',
     !str_contains((string)file_get_contents($box), 'private console') && !str_contains((string)file_get_contents($box), '"qty":65'));
@@ -79,13 +84,31 @@ checkCloud('same-day restore transfers position, kill switch and replay data whi
     && !is_file("$root/restore/data/health.json")
     && !is_file("$root/restore/data/session_example.json")
     && !is_file("$root/restore/secrets.php"));
+checkCloud('encrypted checkpoint preserves OI, premium, volume, book depth, decisions, and ledger byte for byte',
+    file_get_contents("$root/restore/data/snapshots/{$day}.jsonl") === $snapshot
+    && file_get_contents("$root/restore/logs/decisions_{$day}.jsonl") === $decisions
+    && file_get_contents("$root/restore/logs/daily_ledger_{$day}.json") === '{"net_pnl":42}');
+paperActionsPack($box, $state, $day, 1, "$root/source");
+checkCloud('failed morning without terminal proof cannot recover',
+    cloudRejects(fn() => paperActionsRestore($box, $state, "$root/incomplete", $day, '400'))
+    && !is_dir("$root/incomplete"));
+file_put_contents("$root/source/data/health.json", json_encode(['checkpoint_ready' => true, 'time' => "{$day}T12:03:00+05:30"]));
+paperActionsPack($box, $state, $day, 1, "$root/source");
+checkCloud('finalized failed morning may recover its same-day position and risk state',
+    paperActionsRestore($box, $state, "$root/recovery", $day, '400') === 'morning'
+    && is_file("$root/recovery/data/engine_state.json")
+    && file_get_contents("$root/recovery/data/KILL") === 'enabled');
+checkCloud('recovery rejects a different run or trading date before writing files',
+    cloudRejects(fn() => paperActionsRestore($box, $state, "$root/other-run", $day, '401'))
+    && cloudRejects(fn() => paperActionsRestore($box, $state, "$root/other-day", '2026-12-03', '400')));
 checkCloud('next-day restore retains risk state and prior ledger for recovery',
     paperActionsRestore($box, $state, "$root/next", '2026-12-03') === 'prior'
     && is_file("$root/next/logs/daily_ledger_{$day}.json") && !is_file("$root/next/data/snapshots/{$day}.jsonl"));
 file_put_contents("$root/source/data/cloud_shutdown", $day);
 paperActionsPack($box, $state, $day, 0, "$root/source");
 checkCloud('shutdown checkpoint blocks the afternoon job or a same-day rerun',
-    paperActionsRestore($box, $state, "$root/stopped", $day) === 'halted');
+    paperActionsRestore($box, $state, "$root/stopped", $day) === 'halted'
+    && paperActionsRestore($box, $state, "$root/stopped-recovery", $day, '400') === 'halted');
 checkCloud('an archive cannot be substituted for a different run',
     cloudRejects(fn() => paperActionsRestore($box, str_replace('-400-', '-401-', $state), "$root/wrong", $day)));
 putenv('KOTAK_PAPER_STATE_KEY=' . base64_encode(random_bytes(32)));

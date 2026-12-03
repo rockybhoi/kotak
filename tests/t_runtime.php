@@ -121,15 +121,20 @@ checkRuntime('old, missing, and future quote timestamps are unavailable',
     !QuoteParser::fresh(QuoteParser::parse(['ltp' => 12, 'lstup_time' => $ts + 1]), $ts, 30));
 
 $telegram = new class(['telegram_token' => '123:dummy', 'telegram_chat_id' => '42']) extends Telegram {
+    public array $chat = ['id' => 42, 'type' => 'private'];
     public array $updates = [];
     public array $messages = [];
     protected function call(string $method, array $params, int $timeout = 10): ?array
     {
+        if ($method === 'getChat') return ['ok' => true, 'result' => $this->chat];
         if ($method === 'getUpdates') return ['ok' => true, 'result' => $this->updates];
         $this->messages[] = $params['text'];
         return ['ok' => true];
     }
 };
+checkRuntime('Telegram readiness verifies the configured private chat', $telegram->verifyPrivateChat());
+$telegram->chat['type'] = 'group';
+checkRuntime('Telegram readiness rejects a group chat', !$telegram->verifyPrivateChat());
 $offset = 0;
 $message = static fn(int $id, string $type, string $cmd, int $update): array => ['update_id' => $update, 'message' => [
     'chat' => ['id' => $id, 'type' => $type], 'text' => $cmd,

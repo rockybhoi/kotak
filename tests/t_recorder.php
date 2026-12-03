@@ -34,3 +34,13 @@ if ($access->chain('SENSEX', $open + 80, 100) !== [] ||
     throw new RuntimeException('Replay failed to keep position quotes fresh and separate from candidate quotes.');
 }
 echo "PASS position quotes remain available outside the strike scan and expire normally\n";
+
+file_put_contents($path, '{"partial"', FILE_APPEND);
+$before = file_get_contents($path);
+try {
+    $recorder->record($open + 180, ['SENSEX' => $candle], [], []);
+    throw new LogicException('Recorder appended after a partial record.');
+} catch (RuntimeException $e) {
+    if (file_get_contents($path) !== $before) throw new RuntimeException('Recorder changed the damaged snapshot.');
+}
+echo "PASS recorder blocks append after an incomplete trailing row\n";

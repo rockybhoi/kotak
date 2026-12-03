@@ -28,8 +28,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $cloud = isset($opt['cloud']);
     if ($cloud) {
         $cfg['cloud_shutdown_enabled'] = true;
-        if (!extension_loaded('pcntl') || empty($cfg['telegram_token']) || empty($cfg['telegram_chat_id'])) {
-            throw new RuntimeException('Cloud paper operation requires PHP pcntl and Telegram credentials.');
+        if (!extension_loaded('pcntl') || !extension_loaded('posix') || empty($cfg['telegram_token']) || empty($cfg['telegram_chat_id'])) {
+            throw new RuntimeException('Cloud paper operation requires PHP pcntl, posix and Telegram credentials.');
         }
         foreach (['curl.cainfo', 'openssl.cafile'] as $setting) {
             $path = (string)ini_get($setting);
@@ -50,7 +50,12 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $telegramLock = $tg->enabled() ? acquireRuntimeLock($cfg, 'telegram') : null;
     $pnl = new PnLCalculator($cfg);
     $risk = new RiskManagementEngine($cfg, $pnl, "$data/engine_state.json");
-    $pnl->dayNet();
+    $ledger = $pnl->readLedger();
+    $completed = count(array_filter($ledger['trades'], fn($trade) => ($trade['bot'] ?? '') === 'ENGINE'));
+    if ($cloud && $completed + (int)($risk->st['position'] !== null) !== $risk->st['trades']) {
+        throw new RuntimeException('Paper risk counters and current-day ledger disagree. Restore verified state before starting.');
+    }
+    $recorder = new DataRecorder($cfg);
     $execLog = new TradingLogger($cfg, 'engine', false, $tg);
     $exec = new OrderExecutionService($cfg, null, $execLog);
     $day = date('Y-m-d');
@@ -62,7 +67,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $services = 'adaptive engine, snapshot recorder, Telegram ' . ($tg->enabled() ? 'enabled' : 'disabled');
     $execLog->info("PAPER | {$day} Asia/Kolkata | {$services} | end {$until}");
     if (isset($opt['check'])) {
-        $execLog->info('Offline preflight passed. Session today: ' . ($scheduled ? 'scheduled' : 'closed') . '.');
+        $execLog->info('Offline preflight passed for paper mode, risk state, snapshot storage and credential format. Session today: ' . ($scheduled ? 'scheduled' : 'closed') . '.');
         return 0;
     }
     if (!$scheduled) {
@@ -86,9 +91,14 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         return $stop = $stop || (is_file($stopFile) && @file_get_contents($stopFile) === $runId)
             || ($cloud && is_file("$data/cloud_shutdown") && @file_get_contents("$data/cloud_shutdown") === $day);
     };
-    $heartbeat = static function (string $status, ?array $mark = null, array $regimes = []) use ($healthFile, $runId): void {
-        atomicWrite($healthFile, json_encode(['pid' => getmypid(), 'run_id' => $runId, 'time' => date('c'), 'status' => $status, 'mark' => $mark, 'regimes' => $regimes], JSON_THROW_ON_ERROR));
+    $heartbeat = static function (string $status, ?array $mark = null, array $regimes = [], bool $checkpointReady = false) use ($healthFile, $runId): void {
+        atomicWrite($healthFile, json_encode(['pid' => getmypid(), 'run_id' => $runId, 'time' => date('c'), 'status' => $status, 'mark' => $mark, 'regimes' => $regimes, 'checkpoint_ready' => $checkpointReady], JSON_THROW_ON_ERROR));
     };
+    if ($cloud && !$tg->verifyPrivateChat()) {
+        $heartbeat('Telegram connectivity check failed', checkpointReady: true);
+        throw new RuntimeException('Telegram private chat is unavailable. Paper startup blocked.');
+    }
+    if ($cloud) $execLog->info('Telegram private chat verified.');
     $heartbeat('authenticating');
     $api = $api ?? new KotakNeoAPI($cfg);
     try {
@@ -96,7 +106,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $api->login();
         $execLog->info('Broker login milliseconds: ' . (int)((microtime(true) - $loginStart) * 1000));
     } catch (Throwable $e) {
-        $heartbeat('authentication failed');
+        $heartbeat('authentication failed', checkpointReady: true);
         $execLog->alert('PAPER startup failed during Kotak authentication.');
         throw $e;
     }
@@ -113,13 +123,13 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $master->load($cfg['eng_indices'], $execLog);
         $execLog->info('Instrument master milliseconds: ' . (int)((microtime(true) - $masterStart) * 1000));
     } catch (Throwable $e) {
-        $heartbeat('instrument master failed');
+        $heartbeat('instrument master failed', checkpointReady: true);
         $execLog->alert('PAPER startup failed while loading the instrument master.');
         throw $e;
     }
     $names = $master->indices();
     if (!$names) {
-        $heartbeat('instrument master unavailable');
+        $heartbeat('instrument master unavailable', checkpointReady: true);
         $execLog->alert('PAPER startup failed. No usable index contracts were found.');
         throw new RuntimeException('No indices with a usable future and option master.');
     }
@@ -141,7 +151,6 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
 
     $access = new LiveMarketAccess($api, $cfg, $master, $md, $execLog, $names);
     $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $execLog, $names);
-    $recorder = new DataRecorder($cfg);
     $seeded = $recorder->restoreCandles($md, time());
     if ($seeded) $execLog->info("Restored {$seeded} completed candles from today's matching futures recordings.");
     $entryTime = static function () use ($stopRequested, $day, $until): ?int {
@@ -154,10 +163,18 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $failures = 0;
     $lastHealth = '';
     $exitCode = 0;
-    $sawFresh = false;
+    $sawFresh = $recordedCandles = false;
+    $lastOiCoverage = null;
     $execLog->alert('PAPER initialized | masters: ' . implode(', ', $names)
         . ($missing ? ' | unavailable: ' . implode(', ', $missing) : '')
         . ($position ? ' | resumed paper position' : ''), true);
+    $warmup = [];
+    foreach ($names as $name) $warmup[$name] = count($md->candles($name));
+    $execLog->decision('runtime_readiness', ['paper' => true, 'telegram_chat_verified' => $cloud,
+        'indices' => $names, 'unavailable_indices' => array_values($missing), 'sensex' => in_array('SENSEX', $names, true),
+        'completed_candles_by_index' => $warmup, 'configured_warmup' => $cfg['eng_min_candles'],
+        'recorder' => 'writable', 'risk_reconciled' => true, 'resumed_position' => $position !== null]);
+
     try {
         while (!$stopRequested() && date('Y-m-d') === $day && date('H:i:s') < $until) {
             if ($tg->enabled() && time() >= $nextPoll) {
@@ -205,7 +222,23 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                         $features[$name] = ['future_token' => $md->idx[$name]['future_token'], 'fq' => array_intersect_key($quote, array_flip(['ltp', 'oi', 'volume', 'quote_ts'])),
                             'pdh' => $md->idx[$name]['pdh'], 'pdl' => $md->idx[$name]['pdl']];
                     }
-                    if ($candles) $recorder->record(time(), $candles, $previousCloses, $chains, $features);
+                    if ($candles) {
+                        $recorder->record(time(), $candles, $previousCloses, $chains, $features);
+                        $recordedCandles = true;
+                        $coverage = [];
+                        $observed = time();
+                        foreach ($fresh as $name => $quote) {
+                            $coverage[$name] = [
+                                'fresh_futures_oi' => $quote['oi'] !== null && QuoteParser::fresh($quote, $observed, $cfg['quote_max_age_sec']),
+                                'fresh_option_oi_quotes' => count(array_filter($chains[$name] ?? [],
+                                    fn($contract) => $contract['q']['oi'] !== null && QuoteParser::fresh($contract['q'], $observed, $cfg['quote_max_age_sec']))),
+                            ];
+                        }
+                        if ($lastOiCoverage !== $coverage) {
+                            $execLog->decision('oi_coverage', ['by_index' => $coverage, 'freshness_basis' => 'quote timestamp']);
+                            $lastOiCoverage = $coverage;
+                        }
+                    }
                     $ts = time();
                     if (!$stopRequested() && date('H:i:s', $ts) < $until) $engine->onCandleClose($ts, $chains, $entryTime);
                     $execLog->decision('timing', ['futures_poll_ms' => $quoteMs, 'chain_record_and_scan_ms' => (int)((microtime(true) - $scanStart) * 1000)], $ts);
@@ -248,7 +281,11 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         }
         atomicWrite($levelsFile, json_encode($levels, JSON_THROW_ON_ERROR));
         $recorder->gzipDay();
-        $heartbeat($exitCode ? 'failed; review logs' : 'stopped');
+        if ($sawFresh && !$recordedCandles && !$stop && $ts >= strtotime("$day $until")) {
+            $execLog->alert('PAPER received fresh quotes but recorded no completed candle during this phase.');
+            $exitCode = 1;
+        }
+        $heartbeat($exitCode ? 'failed; review logs' : 'stopped', checkpointReady: true);
         $opportunities = $execLog->opportunitySummary();
         $ledger = $pnl->readLedger();
         $summary = 'PAPER stopped | trades ' . count($ledger['trades'])
