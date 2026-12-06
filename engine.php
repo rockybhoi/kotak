@@ -36,6 +36,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
             if (!is_file($path) || !is_readable($path)) throw new RuntimeException("Cloud CA bundle missing for {$setting}.");
         }
     }
+    $sha = (string)getenv('GITHUB_SHA');
+    $revision = preg_match('/^[a-f0-9]{40}$/D', $sha) ? $sha : 'local checkout';
+    $strategyVersion = 'adaptive-options-v3/baseline';
     $cfg['eng_require_book_fill'] = true;
     $cfg['replay_strategy'] = 'baseline';
     $cfg['replay_exit_confirmed'] = false;
@@ -65,6 +68,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $calendarOpen = regularMarketDay($cfg, time());
     $scheduled = $calendarOpen && date('H:i:s') < $until;
     $services = 'adaptive engine, snapshot recorder, Telegram ' . ($tg->enabled() ? 'enabled' : 'disabled');
+    $execLog->info("Build {$revision} | {$strategyVersion} | engine.php | entry mode paper only");
     $execLog->info("PAPER | {$day} Asia/Kolkata | {$services} | end {$until}");
     if (isset($opt['check'])) {
         $execLog->info('Offline preflight passed for paper mode, risk state, snapshot storage and credential format. Session today: ' . ($scheduled ? 'scheduled' : 'closed') . '.');
@@ -75,6 +79,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         return $risk->st['position'] === null ? 0 : 1;
     }
 
+    $startedAt = date('c');
     $stop = false;
     if (PHP_OS_FAMILY === 'Windows') {
         if (!sapi_windows_set_ctrl_handler(static function () use (&$stop): void { $stop = true; })) {
@@ -165,15 +170,25 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $exitCode = 0;
     $sawFresh = $recordedCandles = false;
     $lastOiCoverage = null;
-    $execLog->alert('PAPER initialized | masters: ' . implode(', ', $names)
-        . ($missing ? ' | unavailable: ' . implode(', ', $missing) : '')
-        . ($position ? ' | resumed paper position' : ''), true);
     $warmup = [];
     foreach ($names as $name) $warmup[$name] = count($md->candles($name));
-    $execLog->decision('runtime_readiness', ['paper' => true, 'telegram_chat_verified' => $cloud,
-        'indices' => $names, 'unavailable_indices' => array_values($missing), 'sensex' => in_array('SENSEX', $names, true),
+    $capital = max(0, $cfg['total_capital'] + min(0, $pnl->dayNet()));
+    $nextHealth = time() + 1800;
+    $firstQuote = $firstEvaluation = $lastQuote = null;
+    $execLog->decision('runtime_readiness', ['paper' => true, 'commit' => $revision, 'strategy' => $strategyVersion,
+        'entry_point' => 'engine.php', 'process_started' => $startedAt, 'broker_authenticated' => true,
+        'telegram_chat_verified' => $cloud ? true : null, 'indices' => $names,
+        'unavailable_indices' => array_values($missing), 'sensex' => in_array('SENSEX', $names, true),
         'completed_candles_by_index' => $warmup, 'configured_warmup' => $cfg['eng_min_candles'],
-        'recorder' => 'writable', 'risk_reconciled' => true, 'resumed_position' => $position !== null]);
+        'oi_status' => 'awaiting first market sample', 'recorder' => 'writable', 'risk_state_loaded' => true,
+        'risk_reconciled' => $cloud ? true : null, 'resumed_position' => $position !== null, 'capital_before_exposure' => $capital]);
+    $execLog->notify(Telegram::esc("PAPER initialized at " . date('H:i:s') . " IST | {$strategyVersion}\n"
+        . "Commit {$revision} | engine.php only\nKotak authenticated | master: " . implode(', ', $names)
+        . ($missing ? ' | excluded: ' . implode(', ', $missing) : '')
+        . "\nCompleted candles (warm-up {$cfg['eng_min_candles']}): " . implode(', ', array_map(
+            fn($name) => $name . ' ' . $warmup[$name], $names))
+        . "\nOI awaiting market data | recorder writable | risk " . ($cloud ? 'reconciled' : 'loaded')
+        . " | paper capital before exposure INR {$capital}" . ($position ? ' | resumed paper position' : '')));
 
     try {
         while (!$stopRequested() && date('Y-m-d') === $day && date('H:i:s') < $until) {
@@ -196,6 +211,13 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                 $fresh = $access->refreshIndices($ts);
                 $quoteMs = (int)((microtime(true) - $quoteStart) * 1000);
                 $ts = time();
+                if ($fresh) {
+                    $lastQuote = max(array_column($fresh, 'quote_ts'));
+                    if ($firstQuote === null) {
+                        $firstQuote = $lastQuote;
+                        $execLog->decision('first_market_data', ['broker_quote_ts' => $firstQuote, 'indices' => array_keys($fresh)], $ts);
+                    }
+                }
                 $status = $fresh ? 'market data available' : 'no fresh market data';
                 if ($lastHealth !== $status) $execLog->alert($status, true);
                 $lastHealth = $status;
@@ -203,6 +225,18 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                 $engine->manage($ts);
                 $recorder->recordPositionQuote(time(), $engine->positionQuote());
                 $heartbeat($status, $engine->positionMark(), $engine->regimes);
+                if ($ts >= $nextHealth) {
+                    $coverageText = [];
+                    foreach (($lastOiCoverage ?? []) as $name => $coverage) {
+                        $coverageText[] = $name . ' futures ' . ($coverage['fresh_futures_oi'] ? 'yes' : 'no')
+                            . ', options ' . $coverage['fresh_option_oi_quotes'];
+                    }
+                    $execLog->notify(Telegram::esc('PAPER running | ' . $status . ' | last broker quote '
+                        . ($lastQuote !== null ? date('H:i:s', $lastQuote) . ' IST' : 'unavailable')
+                        . "\n" . $execLog->phaseStatistics()
+                        . "\nLast observed fresh OI: " . ($coverageText ? implode(' | ', $coverageText) : 'awaiting samples')));
+                    $nextHealth = $ts + 1800;
+                }
                 if (!$fresh) {
                     // The endpoint responded. Wait for the feed, with entries gated off.
                     $failures = 0;
@@ -240,7 +274,13 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                         }
                     }
                     $ts = time();
-                    if (!$stopRequested() && date('H:i:s', $ts) < $until) $engine->onCandleClose($ts, $chains, $entryTime);
+                    if (!$stopRequested() && date('H:i:s', $ts) < $until) {
+                        $engine->onCandleClose($ts, $chains, $entryTime);
+                        if ($firstEvaluation === null) {
+                            $firstEvaluation = $ts;
+                            $execLog->decision('first_market_evaluation', ['completed_candle_indices' => array_keys($candles)]);
+                        }
+                    }
                     $execLog->decision('timing', ['futures_poll_ms' => $quoteMs, 'chain_record_and_scan_ms' => (int)((microtime(true) - $scanStart) * 1000)], $ts);
                     $md->clearFlags();
                     $md->save($mdFile);
@@ -288,12 +328,14 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $heartbeat($exitCode ? 'failed; review logs' : 'stopped', checkpointReady: true);
         $opportunities = $execLog->opportunitySummary();
         $ledger = $pnl->readLedger();
-        $summary = 'PAPER stopped | trades ' . count($ledger['trades'])
-            . ' | gross INR ' . $ledger['gross_pnl'] . ' | charges INR ' . $ledger['charges']
-            . ' | realized net INR ' . $ledger['net_pnl']
-            . ($opportunities !== '' ? "\n" . $opportunities : '');
-        if (isset($opt['no-summary']) && !$stop) $execLog->info($summary);
-        else $execLog->alert($summary, true);
+        $performance = 'PAPER trading performance' . "\n" . PnLCalculator::strategySummary($ledger);
+        $operational = 'PAPER operations | ' . ($exitCode ? 'phase failed' : 'phase finished')
+            . ' | first evaluation ' . ($firstEvaluation !== null ? date('H:i:s', $firstEvaluation) . ' IST' : 'none')
+            . "\n" . $execLog->phaseStatistics() . ($opportunities !== '' ? "\n" . $opportunities : '');
+        foreach ([$operational, $performance] as $summary) {
+            $execLog->info($summary);
+            if (!isset($opt['no-summary']) || $stop) $execLog->notify(Telegram::esc($summary));
+        }
     }
     return $exitCode;
 }

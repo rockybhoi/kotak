@@ -36,7 +36,12 @@ class LiveMarketAccess
                 if (($this->quoteStatus[array_key_first($map)] ?? null) !== 'segment quote request failed') {
                     $this->log->info("Index quotes unavailable for {$seg}: quote request failed.");
                 }
-                foreach ($map as $n => $token) $this->quoteStatus[$n] = 'segment quote request failed';
+                foreach ($map as $n => $token) {
+                    if (($this->quoteStatus[$n] ?? null) !== 'segment quote request failed') {
+                        $this->log->decision('index_feed', ['index' => $n, 'segment' => $seg, 'reason' => 'segment quote request failed']);
+                    }
+                    $this->quoteStatus[$n] = 'segment quote request failed';
+                }
                 continue;
             }
             foreach ($map as $n => $tok) {
@@ -51,6 +56,8 @@ class LiveMarketAccess
                 }
                 if (($this->quoteStatus[$n] ?? null) !== $reason) {
                     $this->log->info("Index {$n}: " . ($reason ?? 'fresh futures quotes resumed'));
+                    $this->log->decision('index_feed', ['index' => $n, 'segment' => $seg,
+                        'reason' => $reason ?? 'fresh futures quotes resumed']);
                 }
                 $this->quoteStatus[$n] = $reason;
                 if ($reason !== null) continue;

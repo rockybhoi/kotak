@@ -226,22 +226,46 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         if (!is_dir($folder)) mkdir($folder, 0777, true);
         $csvFile = "{$folder}/{$segName}_" . date('Y-m-d') . ".csv";
 
-        if (file_exists($csvFile) && filesize($csvFile) > 10000) return $csvFile;
+        if ($this->hasMasterHeader($csvFile)) return $csvFile;
 
         $url = $this->baseUrl . "/script-details/1.0/masterscrip/file-paths";
         $headers = ['Authorization: ' . $this->config['access_token']];
-        $res = $this->request('GET', $url, $headers);
+        $res = $this->retryMasterTransport(fn() => $this->request('GET', $url, $headers));
         $paths = $res['data']['filesPaths'] ?? ($res['filesPaths'] ?? []);
 
+        if (!is_array($paths)) throw new RuntimeException('Kotak returned an invalid master-path list.');
         foreach ($paths as $p) {
             if (is_string($p) && preg_match('~(?:^|/)' . preg_quote($segName, '~') . '(?:\.csv|_[^/]+\.csv)$~i', parse_url($p, PHP_URL_PATH) ?? '')) {
-                $this->downloadFileViaCurl($p, $csvFile);
-                if (file_exists($csvFile) && filesize($csvFile) > 10000) {
-                    return $csvFile;
-                }
+                $this->retryMasterTransport(fn() => $this->downloadFileViaCurl($p, $csvFile));
+                return $csvFile;
             }
         }
         return null;
+    }
+
+    private function retryMasterTransport(callable $read): mixed
+    {
+        try {
+            return $read();
+        } catch (RuntimeException $e) {
+            $code = $e->getCode();
+            if ($code !== 0 && ($code < 500 || $code > 599)) throw $e;
+            sleep(2);
+        }
+        return $read();
+    }
+
+    private function hasMasterHeader(string $path): bool
+    {
+        if (!is_file($path) || ($fp = @fopen($path, 'rb')) === false) return false;
+        try {
+            $header = array_map(static fn($name) => trim((string)$name), fgetcsv($fp, 0, ',', '"', '') ?: []);
+            if (isset($header[0])) $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', $header[0]);
+            return !array_diff(['pSymbol', 'pTrdSymbol', 'pExchSeg'], $header)
+                && fgetcsv($fp, 0, ',', '"', '') !== false;
+        } finally {
+            fclose($fp);
+        }
     }
 
     private function downloadFileViaCurl($fileUrl, $savePath)
@@ -262,11 +286,13 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
                 CURLOPT_CONNECTTIMEOUT => 10,
                 CURLOPT_TIMEOUT => 30,
             ]);
-            $ok = curl_exec($ch) && curl_getinfo($ch, CURLINFO_HTTP_CODE) === 200;
+            $downloaded = curl_exec($ch);
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
             curl_close($ch);
             fclose($fp);
-            if (!$ok || filesize($tmp) <= 10000 || !@rename($tmp, $savePath)) {
-                throw new RuntimeException('Instrument master download failed or was incomplete.');
+            if (!$downloaded || $status !== 200) throw new RuntimeException('Instrument master download failed.', $status);
+            if (!$this->hasMasterHeader($tmp) || !@rename($tmp, $savePath)) {
+                throw new RuntimeException('Instrument master body was invalid or could not be saved.');
             }
         } finally {
             if (is_resource($fp)) fclose($fp);

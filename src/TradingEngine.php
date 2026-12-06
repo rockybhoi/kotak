@@ -95,7 +95,12 @@ class TradingEngine
             $name = $row['index'];
             $this->regimes[$name] = $row['regime']['regime'] ?? $row['reasons'][0];
             $scan[$name] = ['score' => round($row['score'], 3), 'eligible' => $row['eligible'],
-                'reason' => $row['reasons'][0], 'future_oi' => $row['future_oi'] ?? null];
+                'reason' => $row['reasons'][0], 'future_oi' => $row['future_oi'] ?? null,
+                'completed_candles' => count($this->md->candles($name)),
+                'regime' => $row['regime']['regime'] ?? null,
+                'future_quote_ts' => $this->md->idx[$name]['quote_ts'],
+                'fresh_recorded_contracts' => count($recordedChains[$name] ?? [])];
+            if ($row['warming_up']) $scan[$name]['no_candidate_reason'] = $row['reasons'][0];
             if (!$row['warming_up']) {
                 $previous = $this->lastM[$name] ?? null;
                 $closeTs = $this->md->idx[$name]['last_close_ts'];
@@ -117,10 +122,13 @@ class TradingEngine
             if ($diagnostics) $scan[$name]['chain_oi'] = OpenInterest::chain($chain, $F);
             if ($row['warming_up']) continue;
             $dir = $row['regime']['direction'];
-            if ($dir === 0) continue;
+            if ($dir === 0) {
+                $scan[$name]['no_candidate_reason'] = 'no directional setup in current regime';
+                continue;
+            }
             $exchange = $this->access->exchange($name);
             $selection = $this->strike->select($this->cfg, $chain, $F, $dir, $row['m'], $row['regime'], $ts, $exchange, $this->pnl);
-            if (!$selection['cands']) $scan[$name]['contract_reason'] = $selection['reason'];
+            if (!$selection['cands']) $scan[$name]['no_candidate_reason'] = $selection['reason'];
 
             foreach ($selection['cands'] as $candidate) {
                 $reasons = $candidate['reject'];
@@ -154,7 +162,8 @@ class TradingEngine
         }
         $winner = $eligible ? reset($eligible) : null;
         $this->log->decision('scan', ['indices' => $scan, 'selected' => $winner['row']['index'] ?? null], $ts);
-        $entryBlocked = null;
+        $entryBlocked = $executionRejection = null;
+        $filled = false;
         if ($winner) {
             $now = $entryTime !== null ? $entryTime() : $ts;
             if ($now === null) {
@@ -176,7 +185,8 @@ class TradingEngine
                 $this->skip($ts, ['index' => $winner['row']['index'], 'WHY_SKIP' => $entryBlocked]);
             } else {
                 $r = $winner['review'];
-                $this->execute($winner['row'], $winner['candidate'], $r['size'], $r['distance'], $r['ev'], $winner['chain'], $r['checks'], $winner['F'], $now);
+                $executionRejection = $this->execute($winner['row'], $winner['candidate'], $r['size'], $r['distance'], $r['ev'], $winner['chain'], $r['checks'], $winner['F'], $now);
+                $filled = $executionRejection === null;
             }
         }
         if (!$diagnostics) return;
@@ -186,13 +196,16 @@ class TradingEngine
             $won = $winner && $winner['row']['index'] === $row['index'] && $winner['candidate']['token'] === $c['token'];
             $reasons = $item['reasons'];
             if (!$won && !$reasons) $reasons[] = 'lower ranked executable opportunity';
-            $position = $this->position();
-            $entered = $won && $position && $position['index'] === $row['index'] && $position['token'] === $c['token'];
-            if ($won && !$entered) $reasons[] = $entryBlocked ?? 'execution rejected';
+            $entered = $won && $filled;
+            if ($won && !$entered) $reasons[] = $entryBlocked ?? $executionRejection;
             $this->log->decision('candidate', [
                 'date' => date('Y-m-d', $ts), 'index' => $row['index'], 'symbol' => $c['symbol'],
                 'direction' => $c['type'], 'strike' => $c['strike'], 'expiry' => date('Y-m-d', $c['expiry']),
-                'premium' => $c['ltp'], 'volume' => $c['volume'], 'oi' => $c['oi_flow'],
+                'premium' => $c['ltp'], 'lot' => $c['lot'],
+                'one_lot_at_ask_inr' => isset($c['ask']) ? round($c['ask'] * $c['lot'], 2) : null,
+                'sized_quantity' => $item['review']['size']['qty'] ?? null,
+                'passed_entry_checks' => $item['eligible'],
+                'volume' => $c['volume'], 'oi' => $c['oi_flow'],
                 'futures_oi' => $row['future_oi'], 'premium_momentum' => $c['prem'] ?? null,
                 'spread_pct' => $c['spread_pct'] ?? null, 'model_greeks' => $c['greeks'] ?? null,
                 'regime' => $row['regime']['regime'],
@@ -253,7 +266,7 @@ class TradingEngine
         return compact('distance', 'size', 'ev', 'checks', 'reject');
     }
 
-    private function execute(array $top, array $best, array $size, float $slDist, array $ev, array $chain, array $checks, float $F, int $ts): void
+    private function execute(array $top, array $best, array $size, float $slDist, array $ev, array $chain, array $checks, float $F, int $ts): ?string
     {
         $seg = $this->md->idx[$top['index']]['segment'];
         $ex = $this->access->exchange($top['index']);
@@ -262,8 +275,9 @@ class TradingEngine
         $key = $top['index'] . '|' . $best['symbol'] . '|' . date('Ymd_Hi', $ts);
         $fill = $this->exec->enter($best, $size['qty'], $q['ask'] ?? $best['ltp'], $q['ask'] ?? null, $seg, $key, $ts);
         if (empty($fill['ok'])) {
-            $this->log->decision('skip', ['WHY_SKIP' => 'execution: ' . $fill['reason'], 'index' => $top['index'], 'strike' => $best['symbol']], $ts);
-            return;
+            $reason = 'execution: ' . $fill['reason'];
+            $this->log->decision('skip', ['WHY_SKIP' => $reason, 'index' => $top['index'], 'strike' => $best['symbol']], $ts);
+            return $reason;
         }
         $entry = $fill['price'];
         $qty = $fill['qty'];
@@ -299,5 +313,6 @@ class TradingEngine
             $t = $this->monitor->close($pos, $best['ltp'], $q['bid'] ?? null, 'SL placement failed - safety exit', $ts);
             if ($t) $this->trades[] = $t;
         }
+        return null;
     }
 }

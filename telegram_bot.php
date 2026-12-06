@@ -54,7 +54,7 @@ function pollTelegramCommands(Telegram $tg, array $cfg, PnLCalculator $pnl, int 
                 if (!$d || empty($d['trades'])) { $tg->send('Aaj koi trade nahi.'); break; }
                 $m = "<b>Aaj</b> net ₹{$d['net_pnl']} (gross ₹{$d['gross_pnl']}, charges ₹{$d['charges']})\n";
                 foreach (array_slice($d['trades'], -12) as $t) $m .= "• {$t['time']} {$t['bot']} {$t['symbol']} ₹{$t['net']}\n";
-                $tg->send($m);
+                $tg->send($m . "\n" . Telegram::esc(PnLCalculator::strategySummary($d)));
                 break;
             case '/positions':
                 $p = $state['position'] ?? null;

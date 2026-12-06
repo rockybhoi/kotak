@@ -108,6 +108,24 @@ class PnLCalculator
         return $d;
     }
 
+    public static function strategySummary(array $ledger): string
+    {
+        $groups = ['ENGINE' => ['trades' => 0, 'gross' => 0.0, 'charges' => 0.0, 'net' => 0.0]];
+        foreach ($ledger['trades'] as $trade) {
+            $bot = $trade['bot'] ?? 'UNKNOWN';
+            $groups[$bot]['trades'] = ($groups[$bot]['trades'] ?? 0) + 1;
+            foreach (['gross', 'charges', 'net'] as $field) {
+                $groups[$bot][$field] = ($groups[$bot][$field] ?? 0.0) + (float)($trade[$field] ?? 0);
+            }
+        }
+        $lines = [];
+        foreach ($groups as $bot => $group) {
+            $lines[] = sprintf('%s | %d trades | gross INR %.2f | charges INR %.2f | net INR %.2f',
+                $bot, $group['trades'], $group['gross'], $group['charges'], $group['net']);
+        }
+        return implode("\n", $lines);
+    }
+
     public static function tradeId(array $position): string
     {
         return 'ENGINE|' . $position['segment'] . '|' . $position['symbol'] . '|' . $position['entry_ts'];

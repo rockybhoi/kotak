@@ -34,6 +34,12 @@ checkCloud('morning and afternoon trade in separate IST windows',
 checkCloud('a delayed run cannot start on a later day and a holiday cannot start',
     $window('morning', '2026-12-03 10:00') === null
     && paperActionsWindow($cfg, 'morning', '2026-12-25T03:37:00Z', strtotime('2026-12-25 09:07')) === null);
+$friday = '2026-12-04T13:47:30Z';
+checkCloud('December 4 late schedule skips both sessions at 19:18 IST',
+    paperActionsWindow($cfg, 'morning', $friday, strtotime('2026-12-04T13:48:09Z')) === null
+    && paperActionsWindow($cfg, 'afternoon', $friday, strtotime('2026-12-04T13:48:20Z')) === null);
+checkCloud('December 7 schedule is eligible at 03:17 UTC',
+    paperActionsWindow($cfg, 'morning', '2026-12-07T03:17:00Z', strtotime('2026-12-07T03:17:00Z')) === '12:03:00');
 checkCloud('calendar coverage failure blocks startup',
     cloudRejects(fn() => paperActionsWindow($cfg, 'morning', '2027-01-04T03:37:00Z', strtotime('2027-01-04 09:07'))));
 

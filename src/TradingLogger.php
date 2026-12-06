@@ -7,6 +7,11 @@ class TradingLogger
     private string $name;
     private bool $quiet;
     private ?Telegram $tg;
+    private int $scans = 0;
+    private int $candidates = 0;
+    private int $eligible = 0;
+    private int $rejected = 0;
+    private array $rejectionCounts = [];
     public array $mem = []; // quiet mode me last records (tests / backtest)
 
     public function __construct(array $cfg, string $name = 'engine', bool $quiet = false, ?Telegram $tg = null)
@@ -39,10 +44,42 @@ class TradingLogger
     public function decision(string $type, array $rec, ?int $ts = null): void
     {
         $ts = $ts ?? time();
+        if ($type === 'scan') {
+            $this->scans++;
+            foreach ($rec['indices'] as $row) {
+                if (isset($row['no_candidate_reason'])) $this->countRejection($row['no_candidate_reason']);
+            }
+        } elseif ($type === 'candidate') {
+            $this->candidates++;
+            if ($rec['passed_entry_checks'] ?? false) $this->eligible++;
+            if ($rec['decision'] === 'NO TRADE') {
+                $this->rejected++;
+                foreach ($rec['reasons'] as $reason) $this->countRejection($reason);
+            }
+        }
         $rec = ['ts' => $ts, 'time' => date('H:i:s', $ts), 'type' => $type] + $rec;
         $json = $this->mask(json_encode($rec, JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR));
         if ($this->quiet) { $this->mem[] = $json; return; }
-        @file_put_contents("{$this->dir}/decisions_" . date('Y-m-d', $ts) . '.jsonl', $json . "\n", FILE_APPEND | LOCK_EX);
+        $line = $json . "\n";
+        if (@file_put_contents("{$this->dir}/decisions_" . date('Y-m-d', $ts) . '.jsonl', $line, FILE_APPEND | LOCK_EX) !== strlen($line)) {
+            throw new RuntimeException('Cannot persist paper decision log.');
+        }
+    }
+
+    private function countRejection(string $reason): void
+    {
+        $key = preg_replace('/\d+(?:\.\d+)?/', '#', $reason);
+        $this->rejectionCounts[$key] = ($this->rejectionCounts[$key] ?? 0) + 1;
+    }
+
+    public function phaseStatistics(): string
+    {
+        $counts = $this->rejectionCounts;
+        arsort($counts);
+        $top = [];
+        foreach (array_slice($counts, 0, 3, true) as $reason => $count) $top[] = "{$reason} ({$count})";
+        return "Phase scans {$this->scans} | candidates {$this->candidates} | passed entry checks {$this->eligible} | no trade {$this->rejected}"
+            . ($top ? "\nMain reasons: " . implode(' | ', $top) : '');
     }
 
     public function alert(string $msg, bool $silent = false): void
@@ -59,6 +96,14 @@ class TradingLogger
         try {
             while (($line = fgets($stream)) !== false) {
                 $row = json_decode($line, true);
+                if (($row['type'] ?? '') === 'scan') {
+                    foreach ($row['indices'] as $name => $scan) {
+                        if (!isset($scan['no_candidate_reason'])) continue;
+                        $reason = preg_replace('/\d+(?:\.\d+)?/', '#', $scan['no_candidate_reason']);
+                        $byIndex[$name][$reason] = ($byIndex[$name][$reason] ?? 0) + 1;
+                    }
+                    continue;
+                }
                 if (($row['type'] ?? '') !== 'candidate' || ($row['decision'] ?? '') !== 'NO TRADE') continue;
                 $name = $row['index'];
                 foreach ($row['reasons'] as $reason) {

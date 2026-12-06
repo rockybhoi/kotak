@@ -4,7 +4,7 @@ require __DIR__ . '/test_config.php';
 mt_srand(11);
 $cfg = testConfig();
 $cfg['paper_trade'] = true;
-$day = date('Y-m-d'); $off = 315532800; $expTs = strtotime("$day +3 days");
+$day = date('Y-m-d'); $off = 315511200; $expTs = strtotime("$day +3 days");
 $rows = [['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'pOptionType', 'dStrikePrice;', 'lExpiryDate', 'lLotSize']];
 $rows[] = ['5001', 'NIFTYFUT', 'NIFTY', 'FUTIDX', 'XX', '-1', $expTs + 20 * 86400 - $off, '65'];
 $meta = []; $tok = 6000;
@@ -12,7 +12,9 @@ foreach ([$expTs, $expTs + 7 * 86400] as $e) for ($k = -14; $k <= 14; $k++) fore
     $K = 24000 + $k * 50; $tok++; $meta[(string)$tok] = [$K, $t, $e];
     $rows[] = [(string)$tok, "NIFTY{$e}{$K}{$t}", 'NIFTY', 'OPTIDX', $t, (string)($K * 100), $e - $off, '65'];
 }
-$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w'); foreach ($rows as $r) fputcsv($fh, $r); fclose($fh);
+$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w');
+foreach ($rows as $i => $row) fputcsv($fh, [...$row, $i ? 'nse_fo' : 'pExchSeg']);
+fclose($fh);
 
 class SimApi implements MarketDataBroker, OrderBroker {
     public int $ts = 0; public float $F = 24000; public array $meta; public string $csv = ""; public array $orders = [];
@@ -112,6 +114,13 @@ if ($fallback !== null) {
             default => null,
         };
         $fixtureEngine->onCandleClose($signalTs, null, $entryTime);
+        if ($profile === 'expired' || $profile === 'shutdown') {
+            $reason = $profile === 'expired' ? 'market quote expired before entry' : 'shutdown or session cutoff reached during scan';
+            $decisions = array_map(fn($line) => json_decode($line, true), $fixtureLog->mem);
+            check("{$profile}: candidate audit includes the exact final rejection and capital estimate",
+                count(array_filter($decisions, fn($row) => ($row['type'] ?? '') === 'candidate'
+                    && in_array($reason, $row['reasons'], true) && $row['one_lot_at_ask_inr'] > 0)) === 1);
+        }
         check("{$profile}: correct entry outcome after index ranking and final entry guard",
             $profile === 'oi' ? ($fixtureEngine->position()['index'] ?? '') === 'SENSEX' : $fixtureEngine->position() === null);
     }

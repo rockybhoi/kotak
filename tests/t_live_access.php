@@ -3,7 +3,7 @@
 require __DIR__ . '/test_config.php';
 $cfg = testConfig();
 $day = date('Y-m-d');
-$expTs = strtotime("$day +2 days"); $off = 315532800; // Kotak epoch offset
+$expTs = strtotime("$day +2 days"); $off = 315511200; // Kotak epoch offset
 $hdr = ['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'pOptionType', 'dStrikePrice;', 'lExpiryDate', 'lLotSize'];
 $rows = [$hdr];
 $rows[] = ['5001', 'NIFTY26NOVFUT', 'NIFTY', 'FUTIDX', 'XX', '-1', $expTs + 20 * 86400 - $off, '65'];
@@ -14,17 +14,21 @@ foreach (['NIFTY' => [24000, 50, 65], 'BANKNIFTY' => [52000, 100, 30]] as $n => 
         $rows[] = [(string)(++$tok), "{$n}{$e}" . ($atm + $k * $step) . $t, $n, 'OPTIDX', $t, (string)(($atm + $k * $step) * 100), $e - $off, (string)$lot];
 }
 $rows[] = ['9999', 'RELIANCE-EQ', 'RELIANCE', 'EQ', '', '0', '0', '1']; // noise row
-$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w'); foreach ($rows as $r) fputcsv($fh, $r); fclose($fh);
+$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w');
+foreach ($rows as $i => $r) fputcsv($fh, [...$r, $i ? 'nse_fo' : 'pExchSeg']);
+fclose($fh);
 $fh = fopen("{$cfg['csv_folder']}/bse_fo_$day.csv", 'w');
-fputcsv($fh, [...$hdr, 'dTickSize ']);
-fputcsv($fh, ['7000', 'SENSEXFUT', 'SENSEX', 'IF', 'XX', '-1', $expTs, '20', '5']);
-fputcsv($fh, ['7001', 'SENSEXCE', 'SENSEX', 'IO', 'CE', '8100000', $expTs, '20', '5']);
+fputcsv($fh, [...$hdr, 'dTickSize ', 'pExchSeg']);
+fputcsv($fh, ['7000', 'SENSEXFUT', 'SENSEX', 'IF', 'XX', '-1', $expTs, '20', '5', 'bse_fo']);
+fputcsv($fh, ['7001', 'SENSEXCE', 'SENSEX', 'IO', 'CE', '8.1e+06', $expTs, '20', '5', 'bse_fo']);
+fputcsv($fh, ['7002', 'EXPIRED', 'SENSEX', 'IO', 'PE', '8.1e+06', strtotime('yesterday 23:59:59'), '20', '5', 'bse_fo']);
+fputcsv($fh, ['7003', 'WRONGSEGMENT', 'SENSEX', 'IO', 'PE', '8.1e+06', $expTs, '20', '5', 'nse_fo']);
 fclose($fh);
 
 class FakeApi2 implements MarketDataBroker {
-    public int $ts = 0; public float $F = 24000; public float $FB = 52000; public int $calls = 0; private array $cfg2;
+    public bool $masterUnavailable = false; public int $ts = 0; public float $F = 24000; public float $FB = 52000; public int $calls = 0; private array $cfg2;
     public function __construct($c) { $this->cfg2 = $c; }
-    public function downloadMasterCsv($seg) { return $this->cfg2['csv_folder'] . "/{$seg}_" . date('Y-m-d') . '.csv'; }
+    public function downloadMasterCsv($seg) { if ($this->masterUnavailable) return null; return $this->cfg2['csv_folder'] . "/{$seg}_" . date('Y-m-d') . '.csv'; }
     public function getQuotes($segment, array $tokens, $kind = 'ltp'): array {
         $this->calls++;
         $out = [];
@@ -47,8 +51,19 @@ $sensex = $master->options('SENSEX')[0];
 check('BSE IF/IO, Unix expiry and paise tick parse correctly', $sensex['expiry'] === $expTs && $sensex['lot'] === 20 && $sensex['tick'] === 0.05);
 check('lot sizes from CSV (65, 30) + future token', $master->lot('NIFTY') === 65 && $master->lot('BANKNIFTY') === 30 && $master->nearestFuture('NIFTY')['token'] === '5001');
 check('options parsed: strike /100, expiry epoch fix', count($master->options('NIFTY')) === 2 * 25 * 2 && $master->options('NIFTY')[0]['strike'] % 50 === 0 && $master->options('NIFTY')[0]['expiry'] === $expTs);
-$master2 = new InstrumentMasterService($api, $cfg); $master2->load(['NIFTY', 'BANKNIFTY'], $log);
-check('cache file reused', count($master2->options('NIFTY')) === count($master->options('NIFTY')));
+check('expired and wrong-segment BSE rows are rejected and status is recorded',
+    count($master->options('SENSEX')) === 1 && $sensex['strike'] === 81000.0 &&
+    str_contains(implode("\n", $log->mem), 'row width or exchange segment mismatch'));
+$api->masterUnavailable = true;
+$master2 = new InstrumentMasterService($api, $cfg); $master2->load(['NIFTY', 'BANKNIFTY', 'SENSEX'], $log);
+check('validated same-day cache recovers a download failure', $master2->indices() === $master->indices());
+$cacheFile = "{$cfg['data_folder']}/instruments_$day.json";
+$cache = json_decode(file_get_contents($cacheFile), true);
+$cache['contracts']['SENSEX']['opts'][0]['expiry'] = strtotime('yesterday');
+file_put_contents($cacheFile, json_encode($cache));
+$master2->load(['SENSEX'], $log);
+check('cache never recovers an expired option', $master2->indices() === []);
+$api->masterUnavailable = false;
 
 $md = new MarketDataService($cfg);
 foreach (['NIFTY', 'BANKNIFTY'] as $n) $md->register($n, 'nse_fo');

@@ -22,7 +22,9 @@ case "${1:?missing command}" in
     created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
     until_time=$("${php_cli[@]}" "$helper" plan "$PAPER_PHASE" "$created_at")
     if [[ -z "$until_time" ]]; then
-      echo 'Session skipped by the exchange calendar or the current IST window.'
+      message="PAPER $PAPER_PHASE skipped by the exchange calendar or IST window. Run created $created_at UTC. Checked $(date '+%F %T %Z')."
+      echo "$message"
+      if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"; fi
       exit 0
     fi
 
@@ -83,6 +85,7 @@ case "${1:?missing command}" in
       echo 'Trading date changed after preflight. Engine start blocked.' >&2
       exit 1
     fi
+    echo "Launching engine.php (PAPER $PAPER_PHASE) at $(date '+%F %T %Z'), cutoff $PAPER_UNTIL IST, commit $GITHUB_SHA."
     options=(--cloud "--until=$PAPER_UNTIL")
     if [[ "$PAPER_PHASE" == morning ]]; then options+=(--no-summary); fi
     "${php_cli[@]}" engine.php "${options[@]}" >> "logs/console_$PAPER_DAY.log" 2>&1 &
