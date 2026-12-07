@@ -166,8 +166,9 @@ $cfg['market_holidays'] = [];
 checkRuntime('closed launcher releases lock and skips authentication', runPaperSystem(['until' => '00:00:00'], $cfg, $api) === 0);
 if (function_exists('proc_open') && (int)date('N') <= 5 && date('H:i:s') < '15:29:30') {
     $fixture = $cfg['csv_folder'] . '/fixture.csv';
-    $exp = strtotime('+2 days midnight') - 315532800;
-    file_put_contents($fixture, "pSymbol,pTrdSymbol,pSymbolName,pInstType,pOptionType,dStrikePrice;,lExpiryDate,lLotSize,dTickSize\n100,NIFTYFUT,NIFTY,FUTIDX,XX,-1,$exp,65,5\n101,NIFTYCE,NIFTY,OPTIDX,CE,2400000,$exp,65,5\n");
+    $exp = strtotime('+2 days midnight') - 315511200;
+    file_put_contents($fixture, "pSymbol,pTrdSymbol,pSymbolName,pInstType,pOptionType,dStrikePrice;,lExpiryDate,lLotSize,dTickSize,pExchSeg\n"
+        . "100,NIFTYFUT,NIFTY,FUTIDX,XX,-1,$exp,65,5,nse_fo\n101,NIFTYCE,NIFTY,OPTIDX,CE,2400000,$exp,65,5,nse_fo\n");
     $state = $cfg['data_folder'];
     $cfgFile = "$state/test-launch.json";
     file_put_contents($cfgFile, json_encode($cfg));
