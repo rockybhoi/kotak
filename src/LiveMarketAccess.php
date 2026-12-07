@@ -38,7 +38,9 @@ class LiveMarketAccess
                 }
                 foreach ($map as $n => $token) {
                     if (($this->quoteStatus[$n] ?? null) !== 'segment quote request failed') {
-                        $this->log->decision('index_feed', ['index' => $n, 'segment' => $seg, 'reason' => 'segment quote request failed']);
+                        $this->log->decision('index_feed', ['index' => $n, 'segment' => $seg,
+                            'instrument' => $this->master->nearestFuture($n)['symbol'],
+                            'broker_code' => $e->getCode(), 'reason' => 'segment quote request failed']);
                     }
                     $this->quoteStatus[$n] = 'segment quote request failed';
                 }
@@ -46,10 +48,12 @@ class LiveMarketAccess
             }
             foreach ($map as $n => $tok) {
                 $reason = null;
+                $quoteTs = null;
                 if (!isset($raw[(string)$tok])) {
                     $reason = 'futures token missing in quote response';
                 } else {
                     $p = QuoteParser::parse($raw[(string)$tok]);
+                    $quoteTs = $p['quote_ts'];
                     if (($p['ltp'] ?? 0) <= 0) $reason = 'futures price unavailable';
                     elseif ($p['quote_ts'] === null) $reason = 'futures timestamp unavailable';
                     elseif (!QuoteParser::fresh($p, $ts + (int)(microtime(true) - $started), $this->cfg['quote_max_age_sec'])) $reason = 'futures quote stale or future-dated';
@@ -57,7 +61,8 @@ class LiveMarketAccess
                 if (($this->quoteStatus[$n] ?? null) !== $reason) {
                     $this->log->info("Index {$n}: " . ($reason ?? 'fresh futures quotes resumed'));
                     $this->log->decision('index_feed', ['index' => $n, 'segment' => $seg,
-                        'reason' => $reason ?? 'fresh futures quotes resumed']);
+                        'instrument' => $this->master->nearestFuture($n)['symbol'], 'broker_quote_ts' => $quoteTs,
+                        'response_count' => count($raw), 'reason' => $reason ?? 'fresh futures quotes resumed']);
                 }
                 $this->quoteStatus[$n] = $reason;
                 if ($reason !== null) continue;

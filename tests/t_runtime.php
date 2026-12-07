@@ -41,6 +41,7 @@ if (($argv[1] ?? '') === '--child') {
     $cfg = json_decode((string)file_get_contents($argv[2]), true, 512, JSON_THROW_ON_ERROR);
     $api = new RuntimeFakeApi($cfg);
     $api->responses = RuntimeFakeApi::loginResponses();
+    $api->responses[] = [200, '{"status":"success","interval":"1min","data":{"candles":[]}}', 0];
     $api->fixture = $cfg['csv_folder'] . '/fixture.csv';
     exit(runPaperSystem(['no-summary' => true], $cfg, $api));
 }
@@ -83,6 +84,21 @@ checkRuntime('mock TOTP then MPIN establish the trade session', $api->methods ==
 $api->responses = RuntimeFakeApi::loginResponses();
 $api->refreshSessionIfNeeded();
 checkRuntime('expired local session reauthenticates', count($api->methods) === 4);
+$asOf = strtotime('2026-12-07 10:41:15');
+$api->responses = [[200, json_encode(['status' => 'SUCCESS', 'data' => ['candles' => [
+    ['2026-12-07T10:41:00+0530', 100, 105, 99, 103, 10],
+    ['2026-12-07T05:10:00Z', 100, 105, 99, 104, 9],
+    ['2026-12-07T10:39:00+05:30', 100, 98, 97, 105, 8],
+    ['2026-12-06T10:40:00+0530', 100, 106, 99, 103, 9],
+]]]), 0]];
+$bars = $api->historicalMinuteCandles('nse_fo', '22', $asOf);
+checkRuntime('historical bars accept only valid closed IST-session OHLC', count($bars) === 1
+    && $bars[0]['t'] === strtotime('2026-12-07 10:40:00') && $bars[0]['v'] === 9.0);
+$warmup = new MarketDataService($cfg);
+$warmup->register('NIFTY', 'nse_fo');
+$warmup->seedWarmup('NIFTY', $bars);
+checkRuntime('historical warm-up generates no tradeable quote or live close flag', count($warmup->candles('NIFTY')) === 1
+    && $warmup->ltp('NIFTY') === null && $warmup->idx['NIFTY']['quote_ts'] === null && !$warmup->anyNewClose());
 foreach ([[401, '{}', 0], [429, '{}', 0], [0, false, 28], [200, '{"stat":"Not_Ok","stCode":1009}', 0]] as $response) {
     $before = count($api->methods);
     $api->responses = [$response];
@@ -95,6 +111,11 @@ foreach ([[401, '{}', 0], [429, '{}', 0], [0, false, 28], [200, '{"stat":"Not_Ok
 }
 
 $log = new TradingLogger($cfg, 't', true);
+$maskLog = new TradingLogger(array_replace($cfg, ['mpin' => '123456']), 't', true);
+$maskLog->decision('audit', ['price' => 123456.7, 'message' => 'credential=123456']);
+$audit = json_decode($maskLog->mem[0], true, 512, JSON_THROW_ON_ERROR);
+checkRuntime('decision redaction preserves numeric market data and masks credential text',
+    $audit['price'] === 123456.7 && $audit['message'] === 'credential=***');
 $pnl = new PnLCalculator($cfg);
 $ts = strtotime('today 10:30:00');
 $riskFile = $cfg['data_folder'] . '/recovery.json';

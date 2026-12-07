@@ -78,6 +78,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KOTAK_PAPER_STATE_KEY: ${{ secrets.KOTAK_PAPER_STATE_KEY }}
+          PAPER_TRIGGER: ${{ github.event.schedule || github.event_name }}
         run: bash .github/scripts/paper-session.sh prepare
       - name: Validate paper mode, credentials, TLS and persisted state
         id: check

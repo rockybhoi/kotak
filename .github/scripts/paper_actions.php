@@ -167,7 +167,11 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
                     ? 'PAPER afternoon blocked. Morning checkpoint or trading-day risk state could not be verified.'
                     : 'PAPER workflow phase failed. Review its state before restarting.';
                 $link = (string)getenv('GITHUB_SERVER_URL') . '/' . getenv('GITHUB_REPOSITORY') . '/actions/runs/' . getenv('GITHUB_RUN_ID');
-                if (!$telegram->send(Telegram::esc($message . "\n" . $link))) throw new RuntimeException('Telegram delivery failed.');
+                $identity = date('Y-m-d H:i:s') . ' IST | paper-session.sh/' . getenv('PAPER_PHASE')
+                    . ' | adaptive-options-v3/baseline';
+                if (!$telegram->send(Telegram::esc($identity . "\n" . $message . "\n" . $link))) {
+                    throw new RuntimeException('Telegram delivery failed.');
+                }
                 break;
             default:
                 throw new RuntimeException('Unknown paper workflow command.');

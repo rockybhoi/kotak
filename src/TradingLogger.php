@@ -12,6 +12,7 @@ class TradingLogger
     private int $eligible = 0;
     private int $rejected = 0;
     private array $rejectionCounts = [];
+    private string $reportSource;
     public array $mem = []; // quiet mode me last records (tests / backtest)
 
     public function __construct(array $cfg, string $name = 'engine', bool $quiet = false, ?Telegram $tg = null)
@@ -20,6 +21,7 @@ class TradingLogger
         $this->name = $name;
         $this->quiet = $quiet;
         $this->tg = $tg;
+        $this->reportSource = $cfg['paper_report_source'] ?? '';
         foreach (['access_token', 'mpin', 'totp_secret', 'telegram_token', 'mobile_number', 'ucc'] as $k) {
             if (!empty($cfg[$k]) && strlen((string)$cfg[$k]) >= 4) $this->secrets[] = (string)$cfg[$k];
         }
@@ -58,7 +60,10 @@ class TradingLogger
             }
         }
         $rec = ['ts' => $ts, 'time' => date('H:i:s', $ts), 'type' => $type] + $rec;
-        $json = $this->mask(json_encode($rec, JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR));
+        array_walk_recursive($rec, function (&$value): void {
+            if (is_string($value)) $value = $this->mask($value);
+        });
+        $json = json_encode($rec, JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);
         if ($this->quiet) { $this->mem[] = $json; return; }
         $line = $json . "\n";
         if (@file_put_contents("{$this->dir}/decisions_" . date('Y-m-d', $ts) . '.jsonl', $line, FILE_APPEND | LOCK_EX) !== strlen($line)) {
@@ -85,7 +90,7 @@ class TradingLogger
     public function alert(string $msg, bool $silent = false): void
     {
         $this->info('ALERT: ' . $msg);
-        if ($this->tg && !$this->quiet) $this->tg->send(Telegram::esc($this->mask($msg)), $silent);
+        $this->notify(Telegram::esc($this->mask($msg)), $silent);
     }
 
     public function opportunitySummary(): string
@@ -130,6 +135,9 @@ class TradingLogger
 
     public function notify(string $html, bool $silent = true): void
     {
-        if ($this->tg && !$this->quiet) $this->tg->send($this->mask($html), $silent);
+        if ($this->tg && !$this->quiet) {
+            $header = $this->reportSource !== '' ? Telegram::esc(date('Y-m-d H:i:s') . ' IST | ' . $this->reportSource) . "\n" : '';
+            $this->tg->send($header . $this->mask($html), $silent);
+        }
     }
 }

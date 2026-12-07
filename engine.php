@@ -39,9 +39,14 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $sha = (string)getenv('GITHUB_SHA');
     $revision = preg_match('/^[a-f0-9]{40}$/D', $sha) ? $sha : 'local checkout';
     $strategyVersion = 'adaptive-options-v3/baseline';
+    $jobId = (string)getenv('GITHUB_RUN_ID');
+    $phase = (string)getenv('PAPER_PHASE');
+    $cfg['paper_report_source'] = 'engine.php | ' . $strategyVersion
+        . (ctype_digit($jobId) && in_array($phase, ['morning', 'afternoon'], true) ? " | Actions $jobId/$phase" : ' | local');
     $cfg['eng_require_book_fill'] = true;
     $cfg['replay_strategy'] = 'baseline';
     $cfg['replay_exit_confirmed'] = false;
+    $cfg['replay_legacy_cost_model'] = false;
     $until = $opt['until'] ?? '15:30:00';
     if (!is_string($until) || !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $until)) {
         throw new RuntimeException('Use --until=HH:MM:SS.');
@@ -158,6 +163,34 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $execLog, $names);
     $seeded = $recorder->restoreCandles($md, time());
     if ($seeded) $execLog->info("Restored {$seeded} completed candles from today's matching futures recordings.");
+    $warmupAt = time();
+    $historySource = [];
+    foreach ($names as $name) {
+        if ($md->candles($name)) {
+            $historySource[$name] = 'local checkpoint or snapshots';
+        } elseif ($stopRequested() || $warmupAt < strtotime("$day 09:16:00") || date('H:i:s') >= $until) {
+            $historySource[$name] = 'no completed session candles requested';
+        } else {
+            $token = $md->idx[$name]['future_token'];
+            try {
+                $bars = $api->historicalMinuteCandles($master->segmentOf($name), $token, $warmupAt);
+            } catch (RuntimeException $e) {
+                $historySource[$name] = 'historical request failed (code ' . $e->getCode() . ')';
+                if ($e->getCode() === 429) break;
+                continue;
+            }
+            $historySource[$name] = $bars ? 'kotak historical 1min' : 'historical response had no completed candles';
+            if ($bars) {
+                $recorder->recordWarmup(time(), $name, $token, $bars);
+                $md->seedWarmup($name, $bars);
+            }
+        }
+    }
+    foreach ($names as $name) {
+        $execLog->decision('candle_warmup', ['index' => $name, 'timeframe' => '1min',
+            'source' => $historySource[$name] ?? 'skipped after historical rate limit',
+            'count' => count($md->candles($name)), 'latest_completed_at' => $md->idx[$name]['last_close_ts']]);
+    }
     $entryTime = static function () use ($stopRequested, $day, $until): ?int {
         $now = time();
         return $stopRequested() || date('Y-m-d', $now) !== $day || date('H:i:s', $now) >= $until ? null : $now;

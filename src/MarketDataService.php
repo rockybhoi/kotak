@@ -130,6 +130,18 @@ class MarketDataService
         $s['last_close_ts'] = $c['t'] + 60;
     }
 
+    public function seedWarmup(string $name, array $candles): void
+    {
+        if (!$this->has($name) || $this->idx[$name]['candles']) return;
+        foreach ($candles as $candle) {
+            // An OHLCV bar cannot reconstruct exchange VWAP or provide an executable quote.
+            $candle['v'] = null;
+            $this->ingestCandle($name, $candle);
+        }
+        $this->idx[$name]['quote_ts'] = $this->idx[$name]['ltp'] = null;
+        $this->idx[$name]['closed_flag'] = false;
+    }
+
     // Kisi index ki candle abhi close hui? (read-and-clear)
     public function popClosed(string $name): bool
     {

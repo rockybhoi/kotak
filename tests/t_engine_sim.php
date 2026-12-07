@@ -93,7 +93,8 @@ if ($fallback !== null) {
         public function exchange($name): string { return 'NSE'; }
     };
     foreach (['baseline', 'oi', 'expired', 'shutdown'] as $profile) {
-        $fixtureCfg = array_replace($cfg, ['replay_strategy' => $profile === 'baseline' ? 'baseline' : 'oi']);
+        $fixtureCfg = array_replace($cfg, ['replay_strategy' => $profile === 'baseline' ? 'baseline' : 'oi',
+            'replay_legacy_cost_model' => true]);
         $fixtureLog = new TradingLogger($fixtureCfg, $profile, true);
         $fixtureMd = new MarketDataService($fixtureCfg);
         $fixtureMd->idx['NIFTY'] = $series;

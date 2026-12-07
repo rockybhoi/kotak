@@ -86,6 +86,8 @@ class TradingEngine
         $this->regimes = [];
         $ranked = [];
         $scan = [];
+        $exposureAtScan = $this->openExposure();
+        $availableCapital = $diagnostics ? max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts))) : null;
         [$allowed, $riskReason] = $this->risk->canEnter($ts, $this->openExposure());
         // Drop inactive contracts to bound memory when strikes change.
         $this->optionSamples = array_filter($this->optionSamples,
@@ -137,7 +139,9 @@ class TradingEngine
                 if (!$allowed) $reasons[] = $riskReason;
                 if ($review) $reasons = array_merge($reasons, $review['reject']);
                 $selected = !$reasons && ($research || ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null)));
-                if (!$selected && !$reasons) $reasons[] = 'baseline considered only its leading index and strike';
+                if (!$selected && !$reasons) {
+                    $reasons[] = $baseline ? 'baseline ranked another strike first' : 'baseline ranked another index first';
+                }
                 if ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null) && $reasons) {
                     $this->skip($ts, ['index' => $name, 'strike' => $candidate['symbol'], 'WHY_SKIP' => implode('; ', $reasons)]);
                 }
@@ -190,6 +194,7 @@ class TradingEngine
             }
         }
         if (!$diagnostics) return;
+        $availableExposure = max(0, $availableCapital * $this->cfg['eng_max_exposure_pct'] - $exposureAtScan);
         foreach ($ranked as $item) {
             $c = $item['candidate'];
             $row = $item['row'];
@@ -198,17 +203,34 @@ class TradingEngine
             if (!$won && !$reasons) $reasons[] = 'lower ranked executable opportunity';
             $entered = $won && $filled;
             if ($won && !$entered) $reasons[] = $entryBlocked ?? $executionRejection;
+            $ask = $c['ask'] ?? null;
+            $bid = $c['bid'] ?? null;
+            $lot = (int)$c['lot'];
+            $tick = $c['tick'] ?? 0.05;
+            $slippage = $this->cfg['eng_paper_slippage_pct'] / 100;
+            $entry = $ask !== null ? roundToTick($ask * (1 + $slippage), $tick) : null;
+            $required = $entry !== null ? round($entry * $lot, 2) : null;
+            $sell = $bid !== null ? roundToTick(max($tick, $bid * (1 - $slippage)), $tick) : null;
+            $charges = $required !== null && $bid !== null && $lot > 0
+                ? $this->pnl->charges($required, $sell * $lot, $this->access->exchange($row['index']), 'opt', $ts) : null;
             $this->log->decision('candidate', [
                 'date' => date('Y-m-d', $ts), 'index' => $row['index'], 'symbol' => $c['symbol'],
                 'direction' => $c['type'], 'strike' => $c['strike'], 'expiry' => date('Y-m-d', $c['expiry']),
                 'premium' => $c['ltp'], 'lot' => $c['lot'],
-                'one_lot_at_ask_inr' => isset($c['ask']) ? round($c['ask'] * $c['lot'], 2) : null,
+                'one_lot_at_ask_inr' => $ask !== null ? round($ask * $lot, 2) : null,
+                'capital_inr' => ['one_lot_premium_with_slippage' => $required, 'current_book_round_trip_charges' => $charges,
+                    'available' => $availableCapital, 'unused_exposure' => $availableExposure,
+                    'effective_premium_cap_before_fees' => min($this->cfg['eng_premium_budget'], $availableCapital, $availableExposure),
+                    'size' => $item['review']['size'] ?? null],
                 'sized_quantity' => $item['review']['size']['qty'] ?? null,
                 'passed_entry_checks' => $item['eligible'],
                 'volume' => $c['volume'], 'oi' => $c['oi_flow'],
                 'futures_oi' => $row['future_oi'], 'premium_momentum' => $c['prem'] ?? null,
                 'spread_pct' => $c['spread_pct'] ?? null, 'model_greeks' => $c['greeks'] ?? null,
                 'regime' => $row['regime']['regime'],
+                'strategy' => $this->cfg['replay_strategy'] ?? 'baseline',
+                'index_score' => $row['score'], 'required_index_score' => $this->cfg['eng_min_opportunity'],
+                'expected_per_unit' => $c['exp'] ?? null,
                 'levels' => ['previous_high' => $this->md->idx[$row['index']]['pdh'], 'previous_low' => $this->md->idx[$row['index']]['pdl'],
                     'opening_range' => $this->md->orb($row['index']), 'swing_high' => $row['m']['swing_high'], 'swing_low' => $row['m']['swing_low'],
                     'vwap_or_twap' => $this->md->vwap($row['index'])],
@@ -258,7 +280,7 @@ class TradingEngine
         $ev = EntrySignalEngine::evaluate($this->cfg, $row, $best, $size, $distance);
         $checks = array_map(fn($c) => ['pass' => $c['pass'], 'avail' => $c['avail'], 'note' => $c['note']], $ev['checks']);
         $reject = $ev['hard_fail'];
-        if (!$size['qty']) $reject[] = 'lot exceeds available capital, exposure, premium budget or remaining stop risk';
+        if (!$size['qty']) $reject = array_merge($reject, $size['reject']);
         if (($this->cfg['eng_require_book_fill'] ?? false) && (($best['ask_qty'] ?? 0) < $size['qty'] || ($best['bid_qty'] ?? 0) < $size['qty'])) {
             $reject[] = 'insufficient top-of-book quantity';
         }

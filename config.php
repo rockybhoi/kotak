@@ -136,7 +136,7 @@ return $credentials + [
     'eng_fill_timeout_sec' => 8,
 
     // paper realism
-    'eng_paper_slippage_pct' => 0.5,   // spread data na ho to ye adverse slippage per side
+    'eng_paper_slippage_pct' => 0.5,   // adverse simulated slippage per side
 
     // charges (verify with Kotak/exchange schedule - rates badalte rehte hain)
     'charges' => [

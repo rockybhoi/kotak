@@ -18,19 +18,28 @@ class PositionSizingEngine
         $qty = 0;
         $risk = 0.0;
         $cost = 0.0;
+        $rejected = [];
+        $oneLot = null;
         if ($lot > 0 && $entry > 0 && $slDist > 0) {
             for ($lots = 1; $lots <= $cfg['eng_max_lots']; $lots++) {
                 $candidate = $lots * $lot;
                 $premium = $entry * $candidate;
                 $charges = $pnl->charges($premium, $stopFill * $candidate, $exchange, 'opt', $ts);
                 $candidateRisk = $slDist * $candidate + $charges;
-                if ($premium > $cfg['eng_premium_budget'] || $premium > $exposureLimit ||
-                    $premium + $charges > $capital || $candidateRisk > $riskLimit) break;
+                if ($lots === 1) $oneLot = ['premium' => round($premium, 2), 'charges_at_stop' => $charges,
+                    'risk_at_stop' => round($candidateRisk, 2), 'risk_limit' => $riskLimit];
+                if ($premium > $cfg['eng_premium_budget']) $rejected[] = 'one lot exceeds premium budget after simulated slippage';
+                if ($premium > $exposureLimit) $rejected[] = 'one lot exceeds remaining exposure';
+                if ($premium + $charges > $capital) $rejected[] = 'one lot and charges exceed available capital';
+                if ($candidateRisk > $riskLimit) $rejected[] = 'one lot stop loss and charges exceed remaining trade risk';
+                if ($rejected) break;
                 $qty = $candidate;
                 $risk = $candidateRisk;
                 $cost = $premium;
             }
         }
-        return ['lots' => $lot > 0 ? intdiv($qty, $lot) : 0, 'qty' => $qty, 'risk_rs' => round($risk, 2), 'cost' => round($cost, 2)];
+        return ['lots' => $lot > 0 ? intdiv($qty, $lot) : 0, 'qty' => $qty, 'risk_rs' => round($risk, 2),
+            'cost' => round($cost, 2), 'one_lot' => $oneLot,
+            'reject' => $qty ? [] : ($rejected ?: ['invalid lot, entry or stop distance'])];
     }
 }

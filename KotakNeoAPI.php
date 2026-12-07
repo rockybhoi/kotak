@@ -400,6 +400,39 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         return $ltp;
     }
 
+    public function historicalMinuteCandles(string $segment, string $token, int $asOf): array
+    {
+        if (!in_array($segment, ['nse_fo', 'bse_fo'], true) || !ctype_digit($token) || (int)$token <= 0) {
+            throw new InvalidArgumentException('Historical futures identifier is invalid.');
+        }
+        $day = date('Y-m-d', $asOf);
+        $query = ['neosymbol' => "$segment|$token", 'fromdate' => $day, 'todate' => $day, 'interval' => '1min'];
+        $response = $this->request('GET', $this->baseUrl . '/market-data/1.0/historical/details',
+            ['Authorization: ' . $this->config['access_token'], 'Content-Type: application/json'], query: $query);
+        if (strtolower((string)($response['status'] ?? '')) !== 'success' || ($response['interval'] ?? '1min') !== '1min' ||
+            !is_array($response['data']['candles'] ?? null)) {
+            throw new RuntimeException('Kotak historical candle response unavailable.', (int)($response['fault']['code'] ?? 0));
+        }
+        $open = strtotime("$day 09:15:00");
+        $end = min($asOf, strtotime("$day 15:30:00"));
+        $candles = [];
+        foreach ($response['data']['candles'] as $row) {
+            if (!is_array($row) || !is_string($row[0] ?? null) ||
+                !preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})$/D', $row[0])) continue;
+            $t = strtotime($row[0]);
+            if ($t === false || $t % 60 !== 0 || $t < $open || $t + 60 > $end) continue;
+            $prices = array_slice($row, 1, 4);
+            if (count($prices) !== 4 || count(array_filter($prices, fn($v) => is_numeric($v) && is_finite((float)$v) && $v > 0)) !== 4) continue;
+            [$o, $h, $l, $c] = array_map('floatval', $prices);
+            if ($h < max($o, $l, $c) || $l > min($o, $h, $c)) continue;
+            $volume = $row[5] ?? null;
+            $v = is_numeric($volume) && is_finite((float)$volume) && $volume >= 0 ? (float)$volume : null;
+            $candles[$t] = compact('t', 'o', 'h', 'l', 'c', 'v');
+        }
+        ksort($candles, SORT_NUMERIC);
+        return array_values($candles);
+    }
+
     public function getQuotes($segment, array $tokens, $kind = 'ltp'): array
     {
         $quotes = [];
@@ -556,10 +589,11 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         return $this->request('POST', $url, $headers, 'jData=' . urlencode($jData));
     }
 
-    // 12. HTTP Request Handler with Rate-Limit (429) Retry Protection
-    private function request($method, $url, $headers, $body = null)
+    // 12. HTTP requests are paced. Callers decide whether a failed request may be retried.
+    private function request($method, $url, $headers, $body = null, array $query = [])
     {
         if (!$this->validBrokerUrl($url)) throw new RuntimeException('Invalid Kotak API endpoint. Authenticate first.');
+        if ($query) $url .= '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986);
         $wait = $this->nextRequestAt - microtime(true);
         if ($wait > 0) usleep((int)($wait * 1000000));
         $this->nextRequestAt = microtime(true) + (float)($this->config['min_call_gap'] ?? 0.35);

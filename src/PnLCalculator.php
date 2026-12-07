@@ -42,9 +42,9 @@ class PnLCalculator
         return round($x, 2);
     }
 
-    public function costPerUnit(float $price, int $qty, string $exchange = 'NSE'): float
+    public function costPerUnit(float $price, int $qty, string $exchange = 'NSE', ?int $ts = null): float
     {
-        return $this->charges($price * $qty, $price * $qty, $exchange) / max(1, $qty);
+        return $this->charges($price * $qty, $price * $qty, $exchange, 'opt', $ts) / max(1, $qty);
     }
 
     public function ledgerFile(?int $ts = null): string

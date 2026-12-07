@@ -38,6 +38,13 @@ class DataRecorder
         $this->lastPositionQuote = $observation;
     }
 
+    public function recordWarmup(int $receivedAt, string $name, string $token, array $candles): void
+    {
+        $this->append(['ts' => $receivedAt, 'idx' => [], 'warmup' => [
+            'index' => $name, 'future_token' => $token, 'source' => 'kotak historical 1min', 'candles' => $candles,
+        ]]);
+    }
+
     public function restoreCandles(MarketDataService $md, int $now): int
     {
         if (!is_file($this->file)) return 0;

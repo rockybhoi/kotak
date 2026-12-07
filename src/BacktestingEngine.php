@@ -37,6 +37,15 @@ class BacktestingEngine
         $lastCandle = [];
         foreach ($lines as $line) {
             $ts = (int)$line['ts'];
+            if (isset($line['warmup'])) {
+                $name = $line['warmup']['index'] ?? '';
+                if ($md->has($name) && !$md->candles($name) && is_array($line['warmup']['candles'] ?? null)) {
+                    $candles = array_filter($line['warmup']['candles'], fn($c) => is_int($c['t'] ?? null) && $c['t'] + 60 <= $ts);
+                    $md->seedWarmup($name, $candles);
+                    if ($candles) $lastCandle[$name] = end($candles)['t'];
+                }
+                continue;
+            }
             $closed = false;
             foreach ($line['idx'] as $n => $x) {
                 if (!isset($x['c']['t']) || $x['c']['t'] + 60 > $ts || $x['c']['t'] <= ($lastCandle[$n] ?? 0)) continue;

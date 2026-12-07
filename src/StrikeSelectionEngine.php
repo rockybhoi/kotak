@@ -79,6 +79,7 @@ class StrikeSelectionEngine
                 $c['volume'] = $q['volume'] ?? null;
                 $c['oi_flow'] = $r['oi_flow'] ?? null;
                 $c['ask'] = $q['ask'];
+                $c['bid'] = $q['bid'];
                 $c['bid_qty'] = $q['bid_qty'] ?? null;
                 $c['ask_qty'] = $q['ask_qty'] ?? null;
                 if ($ltp === null || $ltp < $cfg['eng_min_option_ltp']) {
@@ -124,10 +125,25 @@ class StrikeSelectionEngine
                 $Mv = $m['atr'] * sqrt($H) * $cfg['eng_move_mult'];
                 $gain = $ad * $Mv + 0.5 * $g['gamma'] * $Mv * $Mv;
                 $decay = $g['theta_min'] * $H;
-                $costUnit = $pnl->costPerUnit($ltp, (int)$r['lot'], $exchange);
-                $friction = $spreadAbs + $costUnit;
+                $costUnit = $pnl->costPerUnit($ltp, (int)$r['lot'], $exchange, $ts);
+                $slippage = 0.0;
+                if (empty($cfg['replay_legacy_cost_model']) && $sp !== null) {
+                    $slipRate = $cfg['eng_paper_slippage_pct'] / 100;
+                    $ask = $q['ask'];
+                    $projectedBid = max($c['tick'] ?? 0.05, $q['bid'] + $gain - $decay);
+                    $buy = $ask * (1 + $slipRate);
+                    $sell = $projectedBid * (1 - $slipRate);
+                    $slippage = ($buy - $ask) + ($projectedBid - $sell);
+                    $lot = (int)$r['lot'];
+                    if ($lot > 0) $costUnit = $pnl->charges($buy * $lot, $sell * $lot, $exchange, 'opt', $ts) / $lot;
+                }
+                // Unknown-spread fixtures already use a conservative slippage-derived proxy above.
+                $friction = $spreadAbs + $slippage + $costUnit;
                 $eNet = $gain - $decay - $friction;
-                $c['exp'] = ['move' => $Mv, 'gain' => $gain, 'decay' => $decay, 'friction' => $friction, 'net' => $eNet];
+                $c['exp'] = ['atr_1m' => $m['atr'], 'hold_min' => $H, 'move' => $Mv, 'gain' => $gain,
+                    'decay' => $decay, 'spread' => $spreadAbs, 'fees' => $costUnit, 'slippage' => $slippage,
+                    'friction' => $friction, 'net' => $eNet,
+                    'net_floor' => max(0, ($cfg['eng_min_edge_multiple'] - 1) * $friction)];
                 if (($gain - $decay) < $cfg['eng_min_edge_multiple'] * $friction) $c['reject'][] = 'expected move cost+decay ko cover nahi karta';
                 if ($eNet <= 0) $c['reject'][] = 'expected net <= 0';
 

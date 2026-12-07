@@ -29,6 +29,18 @@ $be = $pnl->breakevenPrice(150, 65, 'NSE');
 $chk = (($be - 150) * 65) - $pnl->charges(150 * 65, $be * 65, 'NSE');
 printf("charges for 150->165 x65 = Rs%.2f | breakeven exit = %.2f (net at BE = %.3f)\n", $ch, $be, $chk);
 if (abs($chk) > 0.7) $bad++; // rounding: 0.01 x qty
+$day = strtotime('2026-12-07 10:00:00');
+$expiry = strtotime('2026-12-08 15:30:00');
+$chain = [['symbol' => 'TESTCE', 'token' => '1', 'type' => 'CE', 'strike' => 24000.0,
+    'expiry' => $expiry, 'lot' => 65, 'tick' => 0.05, 'grid_step' => 50.0, 'grid_atm' => 24000.0,
+    'q' => ['ltp' => 80.0, 'ask' => 80.5, 'bid' => 79.5]]];
+$strike = new StrikeSelectionEngine();
+$old = $strike->select(array_replace($cfg, ['replay_legacy_cost_model' => true]), $chain, 24000, 1, ['atr' => 15], ['regime' => 'strong_bullish'], $day, 'NSE', $pnl)['cands'][0]['exp'];
+$new = $strike->select($cfg, $chain, 24000, 1, ['atr' => 15], ['regime' => 'strong_bullish'], $day, 'NSE', $pnl)['cands'][0]['exp'];
+$costModelOk = $old['slippage'] === 0.0 && $new['slippage'] > 0 && $new['net'] < $old['net']
+    && abs($new['net'] - ($new['gain'] - $new['decay'] - $new['spread'] - $new['fees'] - $new['slippage'])) < 1e-8;
+echo ($costModelOk ? 'PASS' : 'FAIL') . " expected payoff deducts spread, fees, slippage and theta once\n";
+$bad += (int)!$costModelOk;
 $r = $pnl->record(['symbol' => 'X', 'qty' => 65, 'entry' => 150, 'exit' => 165]);
 echo json_encode($r) . "\n";
 echo $bad ? "FAILED $bad\n" : "ALL OK\n";
