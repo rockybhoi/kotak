@@ -121,6 +121,19 @@ case "${1:?missing command}" in
   notify)
     "${php_cli[@]}" "$helper" notify
     ;;
+  export)
+    if [[ ! "$PAPER_ARCHIVE" =~ ^kotak-paper-v1-state-[0-9]{4}-[0-9]{2}-[0-9]{2}-(morning|afternoon)-([0-9]+)-[0-9]+$ ]]; then
+      echo 'Invalid paper archive identity.' >&2
+      exit 1
+    fi
+    source_run=${BASH_REMATCH[2]}
+    printf '%s' "$PAPER_RECIPIENT" | base64 --decode > "$work/recipient.pem"
+    openssl x509 -in "$work/recipient.pem" -noout -checkend 0 > /dev/null
+    gh run download "$source_run" --repo "$GITHUB_REPOSITORY" --name "$PAPER_ARCHIVE" --dir "$work/archive"
+    "${php_cli[@]}" "$helper" unpack "$work/archive/checkpoint.bin" "$PAPER_ARCHIVE" "$work/plain"
+    tar -C "$work/plain" -czf - data logs | openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+      -out "$work/export.cms" "$work/recipient.pem"
+    ;;
   *)
     echo 'Unknown paper launcher command.' >&2
     exit 1
