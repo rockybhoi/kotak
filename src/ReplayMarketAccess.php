@@ -12,9 +12,8 @@ class ReplayMarketAccess
 
     public function setSnapshot(array $line): void
     {
-        $this->snap = $line['idx'] ?? [];
-        $this->positionQuote = $line['position_quote'] ?? null;
-
+        foreach ($line['idx'] ?? [] as $name => $index) $this->snap[$name] = $index;
+        if (isset($line['position_quote'])) $this->positionQuote = $line['position_quote'];
     }
 
     private static function q(array $q): array
@@ -49,17 +48,20 @@ class ReplayMarketAccess
 
     public function optionQuote(string $name, array $c, int $ts): ?array
     {
+        $latest = null;
         $observation = $this->positionQuote;
         if (($observation['index'] ?? null) === $name && (string)$observation['token'] === (string)$c['token']) {
             $q = self::q($observation['q']);
-            if ($this->maxQuoteAge === null || QuoteParser::fresh($q, $ts, $this->maxQuoteAge)) return $q;
+            if ($this->maxQuoteAge === null || QuoteParser::fresh($q, $ts, $this->maxQuoteAge)) $latest = $q;
         }
         foreach ($this->snap[$name]['ch'] ?? [] as $r) {
             if ((string)$r['tk'] !== (string)$c['token']) continue;
             $quote = self::q($r['q']);
-            if ($this->maxQuoteAge === null || QuoteParser::fresh($quote, $ts, $this->maxQuoteAge)) return $quote;
+            if (($this->maxQuoteAge === null || QuoteParser::fresh($quote, $ts, $this->maxQuoteAge)) &&
+                ($latest === null || ($quote['quote_ts'] ?? 0) > ($latest['quote_ts'] ?? 0))) $latest = $quote;
             break;
         }
+        if ($latest !== null) return $latest;
         $this->missingQuotes++;
         return null;
     }

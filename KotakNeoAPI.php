@@ -433,6 +433,13 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         return array_values($candles);
     }
 
+    public function retryDelay(int $fallback): int
+    {
+        return $this->retryAfter ?? $fallback;
+    }
+
+    private ?int $retryAfter = null;
+
     public function getQuotes($segment, array $tokens, $kind = 'ltp'): array
     {
         $quotes = [];
@@ -597,7 +604,14 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         $wait = $this->nextRequestAt - microtime(true);
         if ($wait > 0) usleep((int)($wait * 1000000));
         $this->nextRequestAt = microtime(true) + (float)($this->config['min_call_gap'] ?? 0.35);
-        [$httpCode, $response, $error] = $this->sendRequest($method, $url, $headers, $body);
+        $result = $this->sendRequest($method, $url, $headers, $body);
+        [$httpCode, $response, $error] = $result;
+        $this->retryAfter = null;
+        $retry = $result[3] ?? '';
+        if ($httpCode === 429 && $retry !== '') {
+            $at = ctype_digit($retry) ? null : strtotime($retry);
+            $this->retryAfter = ctype_digit($retry) ? (int)$retry : ($at !== false ? max(0, $at - time()) : null);
+        }
         if ($error !== 0 || $response === false) throw new RuntimeException("Kotak transport failed (cURL {$error}).");
         if ($httpCode < 200 || $httpCode >= 300) {
             throw new RuntimeException("Kotak returned HTTP {$httpCode}.", $httpCode);
@@ -610,6 +624,12 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
     protected function sendRequest(string $method, string $url, array $headers, ?string $body): array
     {
         $ch = curl_init();
+        $retryAfter = '';
+        curl_setopt($ch, CURLOPT_HEADERFUNCTION, static function ($handle, string $line) use (&$retryAfter): int {
+            if (stripos($line, 'HTTP/') === 0) $retryAfter = '';
+            if (stripos($line, 'Retry-After:') === 0) $retryAfter = trim(substr($line, 12));
+            return strlen($line);
+        });
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
@@ -629,7 +649,7 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         $error = curl_errno($ch);
         $status = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
-        return [$status, $response, $error];
+        return [$status, $response, $error, $retryAfter];
     }
 
     // 13. Top Liquid Gainers Scanner (With 5x MIS Buying Power Awareness)
@@ -1196,6 +1216,7 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
     }
     public function sendDailySummaryTelegram($label = 'DAILY REPORT')
     {
+        if (empty($this->config['legacy_paper_strategy'])) return false;
         require_once __DIR__ . '/src/Telegram.php';
         $tg = new Telegram($this->config);
         if (!$tg->enabled()) return false;

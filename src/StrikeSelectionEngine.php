@@ -42,7 +42,7 @@ class StrikeSelectionEngine
     public function select(array $cfg, array $chain, float $F, int $dir, array $m, array $regime, int $ts, string $exchange, PnLCalculator $pnl): array
     {
         $type = $dir > 0 ? 'CE' : 'PE';
-        $research = ($cfg['replay_strategy'] ?? 'baseline') !== 'baseline';
+        $research = !in_array($cfg['replay_strategy'] ?? 'baseline', ['baseline', 'affordable'], true);
         $rows = array_values(array_filter($chain, fn($r) => $r['type'] === $type));
         if (!$rows) return ['best' => null, 'cands' => [], 'reason' => 'chain empty'];
         $exps = array_values(array_unique(array_column($rows, 'expiry')));

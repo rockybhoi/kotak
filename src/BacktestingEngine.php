@@ -16,6 +16,28 @@ class BacktestingEngine
         return $lines;
     }
 
+    public static function withRecordedScans(array $lines, string $file, string $day): array
+    {
+        $count = 0;
+        $stream = fopen($file, 'rb');
+        try {
+            while (($line = fgets($stream)) !== false) {
+                $scan = json_decode($line, true);
+                if (($scan['type'] ?? '') !== 'scan' || !is_int($scan['ts'] ?? null) ||
+                    date('Y-m-d', $scan['ts']) !== $day || empty($scan['indices'])) continue;
+                $lines[] = ['ts' => $scan['ts'], 'idx' => [], 'recorded_scan' => [
+                    'indices' => $scan['indices'], 'market_context' => $scan['market_context'] ?? [],
+                ]];
+                $count++;
+            }
+        } finally {
+            fclose($stream);
+        }
+        if (!$count) throw new RuntimeException('No dated scan diagnostics found for ' . $day);
+        usort($lines, fn($a, $b) => ($a['ts'] <=> $b['ts']) ?: (isset($a['recorded_scan']) <=> isset($b['recorded_scan'])));
+        return $lines;
+    }
+
     // Ek din replay. Return [trades, skips(reason=>count), candlesSeen]
     public static function runDay(array $cfg, array $lines): array
     {
@@ -35,8 +57,13 @@ class BacktestingEngine
         $engine = new TradingEngine($cfg, $md, $access, $exec, $risk, $pnl, $log, $names);
 
         $lastCandle = [];
+        $recordedScans = (bool)array_filter($lines, fn($line) => isset($line['recorded_scan']));
         foreach ($lines as $line) {
             $ts = (int)$line['ts'];
+            if (isset($line['recorded_scan'])) {
+                $engine->onCandleClose($ts, $access->chains($ts), fn() => $ts, $line['recorded_scan']);
+                continue;
+            }
             if (isset($line['warmup'])) {
                 $name = $line['warmup']['index'] ?? '';
                 if ($md->has($name) && !$md->candles($name) && is_array($line['warmup']['candles'] ?? null)) {
@@ -52,9 +79,15 @@ class BacktestingEngine
                 $lastCandle[$n] = $x['c']['t'];
                 $closed = true;
                 if (!$md->has($n)) $md->register($n, $cfg['eng_index_segment'][$n] ?? 'nse_fo');
+                $lastQuote = $md->idx[$n]['quote_ts'];
+                $lastPrice = $md->idx[$n]['ltp'];
                 $md->ingestCandle($n, $x['c'], $x['pc'] ?? null);
+                // A completed bar is indicator evidence, never a new quote.
+                $md->idx[$n]['quote_ts'] = $lastQuote;
+                $md->idx[$n]['ltp'] = $lastPrice;
                 $md->setPrevDayLevels($n, $x['pdh'] ?? null, $x['pdl'] ?? null);
-                if (isset($x['fq']) && QuoteParser::fresh($x['fq'], $ts, $cfg['quote_max_age_sec'])) {
+                if (isset($x['fq']) && QuoteParser::fresh($x['fq'], $ts, $cfg['quote_max_age_sec']) &&
+                    $x['fq']['quote_ts'] >= ($lastQuote ?? 0)) {
                     $md->observeFuture($n, $x['fq']);
                     $md->idx[$n]['quote_ts'] = $x['fq']['quote_ts'];
                     $md->idx[$n]['ltp'] = $x['fq']['ltp'];
@@ -63,7 +96,7 @@ class BacktestingEngine
             $md->clearFlags();
             $access->setSnapshot($line);
             $engine->manage($ts);
-            if ($closed) $engine->onCandleClose($ts, isset($cfg['replay_symbol']) ? $access->chains($ts) : null);
+            if ($closed && !$recordedScans) $engine->onCandleClose($ts, isset($cfg['replay_symbol']) ? $access->chains($ts) : null);
         }
         $last = end($lines);
         // End-of-file can be caused by a recorder outage. Preserve unresolved positions in the report.

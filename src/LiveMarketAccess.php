@@ -83,7 +83,8 @@ class LiveMarketAccess
     {
         if ($offsets === null && isset($this->chainCache[$name]) && $this->chainCache[$name]['F'] === $F &&
             $ts - $this->chainCache[$name]['ts'] <= $this->cfg['quote_max_age_sec']) {
-            return array_values(array_filter($this->chainCache[$name]['rows'], fn($o) => QuoteParser::fresh($o['q'], $ts, $this->cfg['quote_max_age_sec'])));
+            $fresh = array_values(array_filter($this->chainCache[$name]['rows'], fn($o) => QuoteParser::fresh($o['q'], $ts, $this->cfg['quote_max_age_sec'])));
+            if ($fresh) return $fresh;
         }
         $started = microtime(true);
         $recording = $offsets === $this->cfg['rec_offsets'];

@@ -4,7 +4,7 @@
 require __DIR__ . '/bootstrap.php';
 $cfg = loadConfig(false);
 $cfg['eng_require_book_fill'] = true;
-$opt = getopt('', ['dir::', 'from::', 'to::', 'set::', 'json::', 'compare', 'symbol:']);
+$opt = getopt('', ['dir::', 'from::', 'to::', 'set::', 'json::', 'compare', 'symbol:', 'decision-dir:', 'edge-multipliers:']);
 $dir = $opt['dir'] ?? $cfg['data_folder'] . '/snapshots';
 foreach ((array)($opt['set'] ?? []) as $kv) { // config override: --set=key=value (numbers/bool auto)
     [$k, $v] = array_pad(explode('=', $kv, 2), 2, '');
@@ -19,7 +19,13 @@ foreach ($files as $f) {
     if (isset($opt['to']) && $d > $opt['to']) continue;
     if (isset($days[$d]) && str_ends_with($f, '.gz')) continue; // plain file ko prefer
     $lines = BacktestingEngine::loadDay($f);
-    if (array_filter($lines, fn($line) => !empty($line['idx']))) $days[$d] = $lines;
+    if (!array_filter($lines, fn($line) => !empty($line['idx']))) continue;
+    if (isset($opt['decision-dir'])) {
+        $file = rtrim($opt['decision-dir'], '/\\') . "/decisions_{$d}.jsonl";
+        if (!is_readable($file)) { fwrite(STDERR, "Missing scan diagnostics for $d.\n"); exit(1); }
+        $lines = BacktestingEngine::withRecordedScans($lines, $file, $d);
+    }
+    $days[$d] = $lines;
 }
 if (!$days) {
     echo "Insufficient data: no usable market snapshots in $dir. Start the paper system to record a session.\n";
@@ -27,10 +33,19 @@ if (!$days) {
 }
 if (isset($opt['compare'])) {
     $reports = [];
-    foreach (['baseline', 'price', 'oi', 'premium', 'combined'] as $mode) {
-        $reports[$mode] = BacktestingEngine::run(array_replace($cfg, ['replay_strategy' => $mode]), $days);
-        $r = $reports[$mode];
-        echo $mode . ' ' . json_encode(['out_of_sample' => $r['out_of_sample'], 'unresolved' => $r['unresolved'],
+    $profiles = [];
+    foreach (['baseline', 'affordable', 'price', 'oi', 'premium', 'combined'] as $mode) $profiles[$mode] = ['replay_strategy' => $mode];
+    foreach (isset($opt['edge-multipliers']) ? explode(',', $opt['edge-multipliers']) : [] as $edge) {
+        if (!is_numeric($edge) || (float)$edge < 1 || !is_finite((float)$edge)) {
+            fwrite(STDERR, "Edge multipliers must be finite numbers >= 1.\n"); exit(1);
+        }
+        $profiles['baseline edge ' . (float)$edge] = ['replay_strategy' => 'baseline', 'eng_min_edge_multiple' => (float)$edge];
+    }
+    foreach ($profiles as $label => $profile) {
+        $reports[$label] = BacktestingEngine::run(array_replace($cfg, $profile), $days);
+        $r = $reports[$label];
+        echo $label . ' ' . json_encode(['overall' => $r['overall'], 'out_of_sample' => $r['out_of_sample'],
+            'unresolved' => $r['unresolved'], 'missing_quotes' => $r['missing_quotes'],
             'trades_per_day' => round($r['overall']['n'] / $r['days'], 2), 'verdict' => $r['verdict_oos']]) . "\n";
     }
     if (isset($opt['json'])) file_put_contents($opt['json'], json_encode($reports, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR));

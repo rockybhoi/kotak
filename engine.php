@@ -47,6 +47,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $cfg['replay_strategy'] = 'baseline';
     $cfg['replay_exit_confirmed'] = false;
     $cfg['replay_legacy_cost_model'] = false;
+    $cfg['shadow_affordable_selection'] = true;
     $until = $opt['until'] ?? '15:30:00';
     if (!is_string($until) || !preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $until)) {
         throw new RuntimeException('Use --until=HH:MM:SS.');
@@ -165,9 +166,15 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     if ($seeded) $execLog->info("Restored {$seeded} completed candles from today's matching futures recordings.");
     $warmupAt = time();
     $historySource = [];
-    foreach ($names as $name) {
+    $pendingHistory = $names;
+    $historyRetries = [];
+    $historyBudget = $warmupAt + 15;
+    while ($pendingHistory) {
+        $name = array_shift($pendingHistory);
         if ($md->candles($name)) {
             $historySource[$name] = 'local checkpoint or snapshots';
+        } elseif (time() >= $historyBudget) {
+            $historySource[$name] ??= 'history request deferred after startup retry budget';
         } elseif ($stopRequested() || $warmupAt < strtotime("$day 09:16:00") || date('H:i:s') >= $until) {
             $historySource[$name] = 'no completed session candles requested';
         } else {
@@ -176,7 +183,18 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                 $bars = $api->historicalMinuteCandles($master->segmentOf($name), $token, $warmupAt);
             } catch (RuntimeException $e) {
                 $historySource[$name] = 'historical request failed (code ' . $e->getCode() . ')';
-                if ($e->getCode() === 429) break;
+                if ($e->getCode() === 429) {
+                    $delay = max(1, $api->retryDelay(5));
+                    if ($delay >= $historyBudget - time()) {
+                        $historyBudget = time();
+                    } else {
+                        for ($i = 0; $i < $delay && !$stopRequested(); $i++) sleep(1);
+                        if (!isset($historyRetries[$name])) {
+                            $historyRetries[$name] = true;
+                            $pendingHistory[] = $name;
+                        }
+                    }
+                }
                 continue;
             }
             $historySource[$name] = $bars ? 'kotak historical 1min' : 'historical response had no completed candles';
@@ -188,7 +206,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     }
     foreach ($names as $name) {
         $execLog->decision('candle_warmup', ['index' => $name, 'timeframe' => '1min',
-            'source' => $historySource[$name] ?? 'skipped after historical rate limit',
+            'source' => $historySource[$name], 'retried' => isset($historyRetries[$name]),
             'count' => count($md->candles($name)), 'latest_completed_at' => $md->idx[$name]['last_close_ts']]);
     }
     $entryTime = static function () use ($stopRequested, $day, $until): ?int {
@@ -215,6 +233,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         'completed_candles_by_index' => $warmup, 'configured_warmup' => $cfg['eng_min_candles'],
         'oi_status' => 'awaiting first market sample', 'recorder' => 'writable', 'risk_state_loaded' => true,
         'risk_reconciled' => $cloud ? true : null, 'resumed_position' => $position !== null, 'capital_before_exposure' => $capital]);
+    $execLog->decision('strategy_config', array_filter($cfg, static fn($key) => str_starts_with($key, 'eng_') ||
+        in_array($key, ['total_capital', 'max_daily_loss', 'quote_max_age_sec', 'charges', 'shadow_affordable_selection'], true), ARRAY_FILTER_USE_KEY));
     $execLog->notify(Telegram::esc("PAPER initialized at " . date('H:i:s') . " IST | {$strategyVersion}\n"
         . "Commit {$revision} | engine.php only\nKotak authenticated | master: " . implode(', ', $names)
         . ($missing ? ' | excluded: ' . implode(', ', $missing) : '')
@@ -262,7 +282,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                     $coverageText = [];
                     foreach (($lastOiCoverage ?? []) as $name => $coverage) {
                         $coverageText[] = $name . ' futures ' . ($coverage['fresh_futures_oi'] ? 'yes' : 'no')
-                            . ', options ' . $coverage['fresh_option_oi_quotes'];
+                            . ', options ' . ($coverage['fresh_option_oi_quotes'] ?? 'not sampled');
                     }
                     $execLog->notify(Telegram::esc('PAPER running | ' . $status . ' | last broker quote '
                         . ($lastQuote !== null ? date('H:i:s', $lastQuote) . ' IST' : 'unavailable')
@@ -297,8 +317,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                         foreach ($fresh as $name => $quote) {
                             $coverage[$name] = [
                                 'fresh_futures_oi' => $quote['oi'] !== null && QuoteParser::fresh($quote, $observed, $cfg['quote_max_age_sec']),
-                                'fresh_option_oi_quotes' => count(array_filter($chains[$name] ?? [],
-                                    fn($contract) => $contract['q']['oi'] !== null && QuoteParser::fresh($contract['q'], $observed, $cfg['quote_max_age_sec']))),
+                                'fresh_option_oi_quotes' => isset($chains[$name]) ? count(array_filter($chains[$name],
+                                    fn($contract) => $contract['q']['oi'] !== null && QuoteParser::fresh($contract['q'], $observed, $cfg['quote_max_age_sec']))) : null,
                             ];
                         }
                         if ($lastOiCoverage !== $coverage) {
@@ -365,9 +385,12 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $operational = 'PAPER operations | ' . ($exitCode ? 'phase failed' : 'phase finished')
             . ' | first evaluation ' . ($firstEvaluation !== null ? date('H:i:s', $firstEvaluation) . ' IST' : 'none')
             . "\n" . $execLog->phaseStatistics() . ($opportunities !== '' ? "\n" . $opportunities : '');
-        foreach ([$operational, $performance] as $summary) {
-            $execLog->info($summary);
-            if (!isset($opt['no-summary']) || $stop) $execLog->notify(Telegram::esc($summary));
+        $execLog->info($operational);
+        $execLog->info($performance);
+        if (!isset($opt['no-summary']) && !$stop && $until === '15:30:00' && $ts >= strtotime("$day $until")) {
+            $execLog->notify(Telegram::esc($operational . "\n\n" . $performance));
+        } elseif ($stop || $exitCode) {
+            $execLog->notify(Telegram::esc($operational));
         }
     }
     return $exitCode;

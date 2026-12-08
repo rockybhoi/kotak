@@ -99,6 +99,15 @@ $warmup->register('NIFTY', 'nse_fo');
 $warmup->seedWarmup('NIFTY', $bars);
 checkRuntime('historical warm-up generates no tradeable quote or live close flag', count($warmup->candles('NIFTY')) === 1
     && $warmup->ltp('NIFTY') === null && $warmup->idx['NIFTY']['quote_ts'] === null && !$warmup->anyNewClose());
+$api->responses = [[429, '{}', 0, '12'], [200, '{"status":"SUCCESS","data":{"candles":[]}}', 0]];
+try {
+    $api->historicalMinuteCandles('nse_fo', '22', $asOf);
+    checkRuntime('historical 429 exposes Retry-After', false);
+} catch (RuntimeException $e) {
+    checkRuntime('historical 429 exposes Retry-After', $e->getCode() === 429 && $api->retryDelay(5) === 12);
+}
+$api->historicalMinuteCandles('bse_fo', '23', $asOf);
+checkRuntime('successful history clears the previous Retry-After', $api->retryDelay(5) === 5);
 foreach ([[401, '{}', 0], [429, '{}', 0], [0, false, 28], [200, '{"stat":"Not_Ok","stCode":1009}', 0]] as $response) {
     $before = count($api->methods);
     $api->responses = [$response];

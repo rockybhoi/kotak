@@ -9,10 +9,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Offline preflight, paper session, or encrypted recording export
+        description: Auto starts an eligible paper phase. Preflight tests offline.
         type: choice
-        default: preflight
+        default: auto
         options:
+          - auto
           - preflight
           - run
           - export
@@ -27,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'run')) && 'kotak-paper-runtime' || format('kotak-offline-{0}', github.run_id) }}
+  group: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'auto' || inputs.mode == 'run' || inputs.mode == ''))) && 'kotak-paper-runtime' || format('kotak-offline-{0}', github.run_id) }}
   cancel-in-progress: false
 
 env:
@@ -133,7 +134,7 @@ jobs:
           if-no-files-found: error
 
       - name: Notify Telegram of a paper runtime failure
-        if: failure() && (github.event_name == 'schedule' || inputs.mode == 'run')
+        if: failure() && (env.PAPER_MODE == 'run' || env.PAPER_MODE == 'auto')
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -144,7 +145,8 @@ jobs:
   afternoon:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'schedule' || inputs.mode == 'run') &&
+      (github.event_name == 'schedule' || inputs.mode == 'run' || inputs.mode == 'auto' ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == '')) &&
       needs.tests.result == 'success' &&
       (needs.morning.result == 'success' || needs.morning.result == 'failure')
     needs: [tests, morning]

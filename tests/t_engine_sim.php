@@ -92,8 +92,10 @@ if ($fallback !== null) {
         public function chain($name, $ts, $F): array { return $name === 'SENSEX' ? $this->rows : []; }
         public function exchange($name): string { return 'NSE'; }
     };
-    foreach (['baseline', 'oi', 'expired', 'shutdown'] as $profile) {
-        $fixtureCfg = array_replace($cfg, ['replay_strategy' => $profile === 'baseline' ? 'baseline' : 'oi',
+    foreach (['baseline', 'shadow', 'affordable', 'oi', 'expired', 'shutdown'] as $profile) {
+        $fixtureCfg = array_replace($cfg, ['replay_strategy' => match ($profile) {
+            'baseline', 'shadow' => 'baseline', 'affordable' => 'affordable', default => 'oi',
+        }, 'shadow_affordable_selection' => $profile === 'shadow',
             'replay_legacy_cost_model' => true]);
         $fixtureLog = new TradingLogger($fixtureCfg, $profile, true);
         $fixtureMd = new MarketDataService($fixtureCfg);
@@ -114,7 +116,11 @@ if ($fallback !== null) {
             'shutdown' => fn() => null,
             default => null,
         };
-        $fixtureEngine->onCandleClose($signalTs, null, $entryTime);
+        $fixtureEngine->onCandleClose($signalTs, $profile === 'shadow' ? ['SENSEX' => $chain] : null, $entryTime);
+        if ($profile === 'shadow') {
+            check('affordable shadow evaluates a lower-ranked index without opening a position',
+                $fixtureEngine->position() === null && str_contains(implode("\n", $fixtureLog->mem), '"type":"shadow_candidate"'));
+        }
         if ($profile === 'expired' || $profile === 'shutdown') {
             $reason = $profile === 'expired' ? 'market quote expired before entry' : 'shutdown or session cutoff reached during scan';
             $decisions = array_map(fn($line) => json_decode($line, true), $fixtureLog->mem);
@@ -123,7 +129,7 @@ if ($fallback !== null) {
                     && in_array($reason, $row['reasons'], true) && $row['one_lot_at_ask_inr'] > 0)) === 1);
         }
         check("{$profile}: correct entry outcome after index ranking and final entry guard",
-            $profile === 'oi' ? ($fixtureEngine->position()['index'] ?? '') === 'SENSEX' : $fixtureEngine->position() === null);
+            in_array($profile, ['oi', 'affordable'], true) ? ($fixtureEngine->position()['index'] ?? '') === 'SENSEX' : $fixtureEngine->position() === null);
     }
 }
 $oi = [];

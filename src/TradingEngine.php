@@ -77,11 +77,37 @@ class TradingEngine
         return $p ? $p['entry'] * $p['qty'] : 0.0;
     }
 
-    public function onCandleClose(int $ts, ?array $recordedChains = null, ?callable $entryTime = null): void
+    public function onCandleClose(int $ts, ?array $recordedChains = null, ?callable $entryTime = null, ?array $recordedScan = null): void
     {
-        $research = ($this->cfg['replay_strategy'] ?? 'baseline') !== 'baseline';
+        $mode = $this->cfg['replay_strategy'] ?? 'baseline';
+        $research = $mode !== 'baseline';
         $diagnostics = $research || $recordedChains !== null;
+        foreach ($recordedScan['market_context'] ?? [] as $name => $context) {
+            if (!$this->md->has($name) || !QuoteParser::fresh($context, $ts, $this->cfg['quote_max_age_sec'])) continue;
+            $this->md->idx[$name]['quote_ts'] = $context['quote_ts'];
+            $this->md->idx[$name]['ltp'] = $context['ltp'];
+        }
         $rows = MultiIndexScanner::rank($this->cfg, $this->md, $this->names, $ts);
+        if ($recordedScan !== null) {
+            $byIndex = array_column($rows, null, 'index');
+            $rows = [];
+            foreach ($recordedScan['indices'] as $name => $observed) {
+                if (!isset($byIndex[$name])) continue;
+                $row = $byIndex[$name];
+                $context = $recordedScan['market_context'][$name] ?? [];
+                if (isset($context['rank'], $context['close_ts']) && $context['close_ts'] <= $ts &&
+                    QuoteParser::fresh($context, $ts, $this->cfg['quote_max_age_sec'])) {
+                    $row = $context['rank'];
+                    $this->md->idx[$name]['last_close_ts'] = $context['close_ts'];
+                }
+                if (!$row['warming_up']) {
+                    $row['score'] = $observed['score'];
+                    $row['eligible'] = $observed['eligible'];
+                    $row['reasons'] = [$observed['reason']];
+                }
+                $rows[] = $row;
+            }
+        }
         $top = $rows[0]['index'] ?? null;
         $this->regimes = [];
         $ranked = [];
@@ -138,7 +164,8 @@ class TradingEngine
                 if (!$row['eligible']) $reasons[] = $row['reasons'][0];
                 if (!$allowed) $reasons[] = $riskReason;
                 if ($review) $reasons = array_merge($reasons, $review['reject']);
-                $selected = !$reasons && ($research || ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null)));
+                $passesChecks = !$reasons;
+                $selected = $passesChecks && ($research || ($baseline && $candidate['token'] === ($selection['best']['token'] ?? null)));
                 if (!$selected && !$reasons) {
                     $reasons[] = $baseline ? 'baseline ranked another strike first' : 'baseline ranked another index first';
                 }
@@ -146,7 +173,7 @@ class TradingEngine
                     $this->skip($ts, ['index' => $name, 'strike' => $candidate['symbol'], 'WHY_SKIP' => implode('; ', $reasons)]);
                 }
                 $item = ['row' => $row, 'candidate' => $candidate, 'review' => $review, 'chain' => $chain,
-                    'F' => $F, 'reasons' => $reasons, 'eligible' => $selected];
+                    'F' => $F, 'reasons' => $reasons, 'eligible' => $selected, 'passes_checks' => $passesChecks];
                 if ($selected || $diagnostics) $ranked[] = $item;
             }
             if ($baseline && !$selection['best'] && $row['eligible'] && $allowed) {
@@ -156,7 +183,11 @@ class TradingEngine
 
         if (!$allowed && $this->position() === null && $rows) $this->skip($ts, ['WHY_SKIP' => 'risk engine: ' . $riskReason]);
         $eligible = array_filter($ranked, fn($item) => $item['eligible']);
-        if ($research) {
+        $affordableRank = static fn($a, $b) => ($b['row']['score'] <=> $a['row']['score']) ?:
+            ($b['candidate']['score'] <=> $a['candidate']['score']) ?: strcmp($a['candidate']['symbol'], $b['candidate']['symbol']);
+        if ($mode === 'affordable') {
+            usort($eligible, $affordableRank);
+        } elseif ($research) {
             usort($eligible, static function ($a, $b) {
                 // Rank complete executable candidates using the model reward/risk, evidence and spread-adjusted score.
                 $score = static fn($item) => $item['review']['ev']['rr'] * $item['review']['ev']['confidence']
@@ -165,7 +196,33 @@ class TradingEngine
             });
         }
         $winner = $eligible ? reset($eligible) : null;
-        $this->log->decision('scan', ['indices' => $scan, 'selected' => $winner['row']['index'] ?? null], $ts);
+        if (!$research && !empty($this->cfg['shadow_affordable_selection'])) {
+            $shadow = array_values(array_filter($ranked, fn($item) => $item['passes_checks'] &&
+                $item['review']['size']['qty'] >= $item['candidate']['lot'] &&
+                isset($item['candidate']['quote_ts']) && $item['candidate']['quote_ts'] <= $ts &&
+                $ts - $item['candidate']['quote_ts'] <= $this->cfg['quote_max_age_sec']));
+            // Keep the same one-position rule. Pick one fully checked candidate after index and strike ranking.
+            usort($shadow, $affordableRank);
+            if ($shadow) {
+                $best = $shadow[0];
+                $this->log->decision('shadow_candidate', ['mode' => 'affordable', 'qualified_count' => count($shadow),
+                    'index' => $best['row']['index'], 'contract' => $best['candidate']['symbol'],
+                    'size' => $best['review']['size'], 'expected_per_unit' => $best['candidate']['exp'],
+                    'baseline_index' => $winner['row']['index'] ?? null,
+                    'baseline_contract' => $winner['candidate']['symbol'] ?? null], $ts);
+            }
+        }
+        $marketContext = [];
+        if (!empty($this->cfg['shadow_affordable_selection'])) {
+            foreach ($rows as $row) {
+                if ($row['warming_up']) continue;
+                $state = $this->md->idx[$row['index']];
+                $marketContext[$row['index']] = ['quote_ts' => $state['quote_ts'], 'ltp' => $state['ltp'],
+                    'close_ts' => $state['last_close_ts'], 'rank' => $row];
+            }
+        }
+        $this->log->decision('scan', ['indices' => $scan, 'market_context' => $marketContext,
+            'selected' => $winner['row']['index'] ?? null], $ts);
         $entryBlocked = $executionRejection = null;
         $filled = false;
         if ($winner) {

@@ -21,6 +21,11 @@ case "${1:?missing command}" in
     # The scheduled timestamp stays fixed for re-runs. A run queued past midnight is stale.
     created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
     echo "PAPER $PAPER_PHASE trigger ${PAPER_TRIGGER:-unknown} | created $created_at UTC | prepared $(date '+%F %T %Z')."
+    if [[ "$PAPER_PHASE" == morning && "${GITHUB_EVENT_NAME:-}" == schedule && $(date +%T) > 09:15:00 ]]; then
+      message="The scheduled run reached preparation after the 09:15 IST market open. GitHub created it at $created_at UTC. Session and checkpoint guards still apply."
+      echo "$message"
+      if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then printf '%s\n' "$message" >> "$GITHUB_STEP_SUMMARY"; fi
+    fi
     until_time=$("${php_cli[@]}" "$helper" plan "$PAPER_PHASE" "$created_at")
     if [[ -z "$until_time" ]]; then
       message="PAPER $PAPER_PHASE skipped by the exchange calendar or IST window. Run created $created_at UTC. Checked $(date '+%F %T %Z')."

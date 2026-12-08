@@ -28,12 +28,22 @@ $lines = BacktestingEngine::loadDay($path);
 if (count($lines) !== 4) throw new RuntimeException('An identical position quote was recorded more than once.');
 $access = new ReplayMarketAccess(['SENSEX' => 'bse_fo'], 30);
 $access->setSnapshot($lines[3]);
+$access->setSnapshot(['ts' => $open + 85, 'idx' => ['NIFTY' => ['ch' => []]]]);
 if ($access->chain('SENSEX', $open + 80, 100) !== [] ||
-    $access->optionQuote('SENSEX', ['token' => '521'], $open + 80)['bid'] !== 19 ||
+    $access->optionQuote('SENSEX', ['token' => '521'], $open + 85)['bid'] !== 19 ||
+    $access->optionQuote('SENSEX', ['token' => '521'], $open + 79) !== null ||
     $access->optionQuote('SENSEX', ['token' => '521'], $open + 111) !== null) {
     throw new RuntimeException('Replay failed to keep position quotes fresh and separate from candidate quotes.');
 }
 echo "PASS position quotes remain available outside the strike scan and expire normally\n";
+
+$scans = $cfg['log_folder'] . '/scans.jsonl';
+file_put_contents($scans, json_encode(['type' => 'scan', 'ts' => $open + 80,
+    'indices' => ['NIFTY' => ['eligible' => true]], 'selected' => 'SENSEX']) . "\n");
+$anchored = BacktestingEngine::withRecordedScans($lines, $scans, '2026-12-04');
+if (!isset($anchored[3]['position_quote'], $anchored[4]['recorded_scan']['indices']['NIFTY']) ||
+    isset($anchored[4]['recorded_scan']['selected'])) throw new RuntimeException('Replay must apply contemporaneous inputs before a scan and discard its outcome.');
+echo "PASS replay anchors ordered scans without copying outcomes\n";
 
 file_put_contents($path, '{"partial"', FILE_APPEND);
 $before = file_get_contents($path);

@@ -69,7 +69,7 @@ class EntrySignalEngine
         if ($premiumAligned && $aligned) $setups[] = 'premium breakout';
         if (($cand['expiry_day'] ?? false) && $aligned && $checks['accel']['pass']) $setups[] = 'expiry-day directional momentum';
         $evidence = match ($mode) {
-            'baseline' => true,
+            'baseline', 'affordable' => true,
             'price' => $checks['accel']['pass'],
             'oi' => $oiAligned,
             'premium' => $premiumAligned,

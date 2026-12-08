@@ -15,6 +15,8 @@ Each market job has a 250-minute limit to leave time for setup, shutdown, encryp
 
 The recovery schedule and a manual `run` use the same runtime concurrency group and encrypted phase markers. If the first trigger is late, the recovery trigger can start an eligible phase. A queued trigger can skip after a completed phase or once the window has closed. If neither trigger starts on time, use a manual `run` during the eligible window. Offline preflight and encrypted export have independent concurrency groups.
 
+On 8 December both cron events arrived after the market closed. The runner started within seconds of GitHub creating those events. Preparation now flags late scheduled starts in the run summary. Recurring `workflow_dispatch` calls at 09:14 IST had been taking the offline preflight path. The default dispatch mode is now `auto`, which applies the same exchange window, single-run lock and checkpoint guards as `run`. Select `preflight` explicitly for offline checks. A dispatcher that explicitly supplies `preflight` continues to run offline checks. An event that arrives after the market windows cannot start the engine, and an unresolved start marker still blocks recovery.
+
 ### One-time repository setup
 
 1. Merge the tested changes to the default `main` branch. Confirm there are no older bot workflows or active legacy jobs.
@@ -60,6 +62,7 @@ The running paper service continues to use the baseline entry and exit rules. Th
 
 ```powershell
 php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --compare --json=comparison.json
+php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --decision-dir=PATH_TO_DECISION_LOGS --compare --edge-multipliers=2,4
 php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --from=2026-12-03 --to=2026-12-03 --symbol=SENSEX26D0384100PE
 php backtest.php --dir=PATH_TO_RECORDED_SNAPSHOTS --set=replay_strategy=combined --set=replay_exit_confirmed=true
 ```
@@ -74,9 +77,13 @@ OI data comes from timestamped quotes when the broker supplies it. The cached qu
 
 The paper engine still uses the baseline entry and exit logic. It rechecks both quote timestamps, risk controls, and shutdown state before submitting a simulated entry. Option strike-grid metadata comes from the instrument master, so missing quotes no longer change the inferred spacing of live strikes. Setup labels describe available evidence for review and leave the entry rules intact.
 
+The `affordable` experiment applies the existing strike window, spread, Greeks, quote freshness, top-of-book quantity and filled-price sizing checks across eligible indices. Cloud sessions log its highest-ranked candidate in `shadow_candidate` and keep the same baseline execution decision. The replay option `--decision-dir` uses the archived scan timestamps and index order. It reads only contemporaneous inputs and recalculates entries. Older recordings still lack some live tick aggregates, write times, and exact decision inputs. The archived-recording option leaves the broader strategy comparisons in replay.
+
 The recorder saves timestamped futures, closed candles, option-chain data, and separate quotes for any open position, including a strike outside the current scan window. Replay consumes those position quotes for exit handling independently of candidate selection. Decisions and fills remain in the encrypted checkpoint alongside the snapshots. When an index has no restored candle state, the engine can seed indicators from completed candles for the same date and futures token. This does not create a fresh quote or reconstruct VWAP from missing ticks. An offline `--symbol` trace adds later observed premiums under `post_session_only`. Those samples are unavailable to the entry decision and do not establish executable fills.
 
 A late startup with no matching checkpoint candles requests completed 1-minute Kotak futures bars for the current session. These bars seed indicators at their recorded arrival time. They carry no executable quote or reconstructed order book and do not trigger an entry by themselves. The modeled option payoff records underlying ATR, projected move, delta and gamma gain, theta, spread, slippage, and dated fees. To compare the former cost calculation against the same recordings, run replay with `--set=replay_legacy_cost_model=true`. The live paper launcher always uses the corrected model. [Kotak historical data API](https://github.com/Kotak-Neo/Kotak-Neo/blob/main/docs/market-data-apis/historical-data.md)
+
+When historical data returns HTTP 429, the startup queue honors `Retry-After` or uses a five-second fallback. It continues with other indices and puts the throttled index behind them for one retry within a 15-second startup retry budget. Longer waits defer history and retain the normal fresh-candle warm-up. An OI report distinguishes an unsampled chain from a sampled chain with zero recent OI-bearing option quotes. A completed afternoon run sends one daily report with its IST timestamp, process and run identity.
 
 Startup records Telegram private-chat verification, Kotak authentication, available and missing masters, SENSEX status, candle warm-up, recorder writability and reconciled risk counters. During the session, the decision log reports fresh futures and option OI coverage from broker quote timestamps. `/status` shows the last evaluated regimes, and the end-of-session message includes the most frequent rejection by index when available. Fresh market data can arrive late at the open. The process waits without entering while the broker responds and the feed is stale. It reports a failed session if fresh underlying data never arrives. The strategy still requires a completed-candle warm-up. Independently confirmed reversals and new exit parameters need comparable historical or forward paper evidence before activation.
 
