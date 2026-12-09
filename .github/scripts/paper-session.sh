@@ -12,6 +12,13 @@ helper=.github/scripts/paper_actions.php
 
 case "${1:?missing command}" in
   prepare)
+    if [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]]; then
+      case "${PAPER_DISPATCH_SOURCE:-}" in
+        cron-job-org|cloudflare-workers) source_label=$PAPER_DISPATCH_SOURCE ;;
+        *) source_label=unspecified ;;
+      esac
+      echo "PAPER $PAPER_PHASE dispatch source (caller label): $source_label"
+    fi
     if [[ "$PAPER_MODE" == preflight ]]; then
       "${php_cli[@]}" "$helper" key-check
       echo 'check_only=true' >> "$GITHUB_OUTPUT"

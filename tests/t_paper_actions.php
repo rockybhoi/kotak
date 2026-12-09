@@ -40,6 +40,9 @@ checkCloud('December 4 late schedule skips both sessions at 19:18 IST',
     && paperActionsWindow($cfg, 'afternoon', $friday, strtotime('2026-12-04T13:48:20Z')) === null);
 checkCloud('December 7 schedule is eligible at 03:17 UTC',
     paperActionsWindow($cfg, 'morning', '2026-12-07T03:17:00Z', strtotime('2026-12-07T03:17:00Z')) === '12:03:00');
+checkCloud('external dispatch slots are inside the morning gate and before the exchange opens',
+    paperActionsWindow($cfg, 'morning', '2026-12-10T03:16:00Z', strtotime('2026-12-10 08:46:00')) === '12:03:00'
+    && paperActionsWindow($cfg, 'morning', '2026-12-10T03:34:00Z', strtotime('2026-12-10 09:04:00')) === '12:03:00');
 checkCloud('calendar coverage failure blocks startup',
     cloudRejects(fn() => paperActionsWindow($cfg, 'morning', '2027-01-04T03:37:00Z', strtotime('2027-01-04 09:07'))));
 

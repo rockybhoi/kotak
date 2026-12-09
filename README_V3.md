@@ -15,6 +15,14 @@ Each market job has a 250-minute limit to leave time for setup, shutdown, encryp
 
 The recovery schedule and a manual `run` use the same runtime concurrency group and encrypted phase markers. If the first trigger is late, the recovery trigger can start an eligible phase. A queued trigger can skip after a completed phase or once the window has closed. If neither trigger starts on time, use a manual `run` during the eligible window. Offline preflight and encrypted export have independent concurrency groups.
 
+### External scheduler
+
+The optional Cloudflare Worker in `scheduler/` calls the existing workflow. Weekday triggers are 08:46 and 09:04 IST (03:16 and 03:34 UTC). The native 08:47 and 09:07 IST schedules remain enabled. The Worker has no public HTTP route and uses the workflow's existing day, phase and duplicate-run checks. GitHub still controls runner start times.
+
+Use a dedicated fine-grained GitHub token for `RockyBhoi/kotak` with **Actions: Read and write**. Connect Wrangler to the authorized Cloudflare Workers Free account, deploy `scheduler/wrangler.json` with `PAPER_DISPATCH_MODE=preflight`, and set `GITHUB_DISPATCH_TOKEN` through Wrangler's secret prompt. Verify a Worker event and the corresponding GitHub offline preflight before deploying with `PAPER_DISPATCH_MODE=auto`. Cron updates can take up to 15 minutes to propagate. No Kotak, Telegram or checkpoint secrets are needed by the Worker. [GitHub dispatch permissions](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) and [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/).
+
+Compare the provider event timestamp with the GitHub workflow run. The optional `dispatch_source` input is supplied by the caller. A GitHub username or that label alone cannot identify the scheduling service. Check any existing scheduler's execution history before changing or retiring it.
+
 On 8 December both cron events arrived after the market closed. The runner started within seconds of GitHub creating those events. Preparation now flags late scheduled starts in the run summary. Recurring `workflow_dispatch` calls at 09:14 IST had been taking the offline preflight path. The default dispatch mode is now `auto`, which applies the same exchange window, single-run lock and checkpoint guards as `run`. Select `preflight` explicitly for offline checks. A dispatcher that explicitly supplies `preflight` continues to run offline checks. An event that arrives after the market windows cannot start the engine, and an unresolved start marker still blocks recovery.
 
 ### One-time repository setup

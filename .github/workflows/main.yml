@@ -17,6 +17,14 @@ on:
           - preflight
           - run
           - export
+      dispatch_source:
+        description: Optional scheduler label for run logs
+        type: choice
+        default: unspecified
+        options:
+          - unspecified
+          - cron-job-org
+          - cloudflare-workers
       archive:
         description: Full name of the paper state artifact to export
         type: string
@@ -50,6 +58,7 @@ jobs:
           coverage: none
       - run: bash -n .github/scripts/paper-session.sh
       - run: sh tests/run_all.sh
+      - run: node --test scheduler/worker.test.mjs
 
   morning:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'export'))
@@ -80,6 +89,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KOTAK_PAPER_STATE_KEY: ${{ secrets.KOTAK_PAPER_STATE_KEY }}
           PAPER_TRIGGER: ${{ github.event.schedule || github.event_name }}
+          PAPER_DISPATCH_SOURCE: ${{ inputs.dispatch_source }}
         run: bash .github/scripts/paper-session.sh prepare
       - name: Validate paper mode, credentials, TLS and persisted state
         id: check
