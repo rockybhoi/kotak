@@ -59,6 +59,7 @@ jobs:
       - run: bash -n .github/scripts/paper-session.sh
       - run: sh tests/run_all.sh
       - run: node --test scheduler/worker.test.mjs
+      - run: python3 -B -m unittest discover -s research -p test_sfeed.py
 
   morning:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'export'))
@@ -124,6 +125,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           PAPER_DAY: ${{ steps.prepare.outputs.day }}
           PAPER_UNTIL: ${{ steps.prepare.outputs.until }}
+          KOTAK_RESEARCH_EOD: ${{ vars.KOTAK_RESEARCH_EOD }}
         run: exec bash .github/scripts/paper-session.sh run
       - name: Encrypt session checkpoint and logs
         id: pack

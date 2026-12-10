@@ -145,6 +145,13 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         throw new RuntimeException('No indices with a usable future and option master.');
     }
     $missing = array_diff($cfg['eng_indices'], $names);
+    if (getenv('KOTAK_RESEARCH_PLAN') === '1') {
+        try {
+            ResearchReplay::writeInstrumentPlan($master, "$data/research-plan.json", $day);
+        } catch (Throwable $e) {
+            $execLog->info('Experimental SFeed instrument plan could not be written.');
+        }
+    }
     if ($missing) $execLog->info('Skipped indices with incomplete masters: ' . implode(', ', $missing));
     $position = $risk->st['position'];
     if ($position !== null && !in_array($position['index'], $names, true)) {
@@ -388,6 +395,15 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $execLog->info($operational);
         $execLog->info($performance);
         if (!isset($opt['no-summary']) && !$stop && $until === '15:30:00' && $ts >= strtotime("$day $until")) {
+            if (getenv('KOTAK_RESEARCH_EOD') === '1') {
+                try {
+                    $research = ResearchReplay::dailyReport($cfg, $day);
+                    atomicWrite($cfg['log_folder'] . "/research_$day.json", json_encode($research, JSON_THROW_ON_ERROR));
+                    $performance .= "\n\n" . ResearchReplay::summary($research);
+                } catch (Throwable $e) {
+                    $performance .= "\n\nExperimental simulation report unavailable.";
+                }
+            }
             $execLog->notify(Telegram::esc($operational . "\n\n" . $performance));
         } elseif ($stop || $exitCode) {
             $execLog->notify(Telegram::esc($operational));

@@ -1,0 +1,171 @@
+<?php
+// A virtual ledger has no broker client and never writes to the baseline ledger.
+class ResearchPortfolio
+{
+    private PnLCalculator $pnl;
+    private RiskManagementEngine $risk;
+    private ?array $pending = null;
+    private ?string $exitReason = null;
+    private array $trades = [];
+    private array $rejects = [];
+    private int $missing = 0;
+    private int $signals = 0;
+
+    public function __construct(private array $cfg)
+    {
+        $this->pnl = new PnLCalculator($cfg, false);
+        $this->risk = new RiskManagementEngine($cfg, $this->pnl);
+    }
+
+    public function reject(string $reason): void
+    {
+        $this->rejects[$reason] = 1 + ($this->rejects[$reason] ?? 0);
+    }
+
+    public function feedReset(): void
+    {
+        if ($this->pending !== null) $this->reject('entry cancelled on feed reset');
+        $this->pending = null;
+    }
+
+    public function offer(array $candidate, int $ts): void
+    {
+        $this->signals++;
+        [$allowed, $reason] = $this->entryAllowed($candidate, $ts);
+        if (!$allowed || $this->pending !== null) {
+            $this->reject($allowed ? 'pending entry' : $reason);
+            return;
+        }
+        $this->pending = $candidate + ['signal_ts' => $ts];
+    }
+
+    private function entryAllowed(array $candidate, int $ts): array
+    {
+        $hm = date('H:i:s', $ts);
+        if ($hm < $candidate['policy']['eng_entry_start'] || $hm > $candidate['policy']['eng_entry_end']) {
+            return [false, 'profile time window'];
+        }
+        return $this->risk->canEnter($ts, 0);
+    }
+
+    public function observe(array $books, array $underlying, int $ts): void
+    {
+        if ($this->risk->st['position'] !== null) {
+            $this->manage($books, $underlying, $ts);
+            return;
+        }
+        if ($this->pending === null || $ts <= $this->pending['signal_ts']) return;
+        $candidate = $this->pending;
+        if ($ts - $candidate['signal_ts'] > $this->cfg['eng_fill_timeout_sec']) {
+            $this->pending = null;
+            $this->reject('no timely fill at displayed price');
+            return;
+        }
+        $q = $books[$candidate['key']] ?? [];
+        if (!QuoteParser::fresh($q, $ts, $this->cfg['research_quote_age_sec']) || !ResearchPricing::book($q) ||
+            $q['quote_ts'] <= $candidate['quote_ts']) return;
+        $future = $underlying[$candidate['index']] ?? [];
+        if (!QuoteParser::fresh($future, $ts, $this->cfg['research_quote_age_sec'])) return;
+        if (($future['ltp'] - $candidate['invalidation']) * $candidate['dir'] <= 0) {
+            $this->pending = null;
+            $this->reject('underlying invalidated before fill');
+            return;
+        }
+        [$allowed, $reason] = $this->entryAllowed($candidate, $ts);
+        if (!$allowed) {
+            $this->pending = null;
+            $this->reject($reason);
+            return;
+        }
+        $this->fill($candidate, $q, $ts);
+    }
+
+    private function fill(array $c, array $q, int $ts): void
+    {
+        $cfg = $c['policy'];
+        $tick = $c['tick'];
+        $slippage = $cfg['eng_paper_slippage_pct'] / 100;
+        $entry = ceil(($q['ask'] * (1 + $slippage)) / $tick - 1e-9) * $tick;
+        if ($entry > $c['limit'] || QuoteParser::spreadPct($q) > $cfg['eng_max_spread_pct']) return;
+        $distance = PositionSizingEngine::stopDistance($cfg, $entry, $c['delta'], $c['atr_u']);
+        $stop = max($tick, floor(($entry - $distance) / $tick + 1e-9) * $tick);
+        $fullPremium = $c['profile'] === 'hero_zero';
+        $stopFill = $fullPremium ? 0.0 : max($tick, floor($stop * (1 - $slippage) / $tick + 1e-9) * $tick);
+        $capital = max(0, $cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
+        $size = PositionSizingEngine::size($cfg, $entry, $entry - $stopFill, $c['lot'], $capital, 0,
+            $this->pnl, $c['exchange'], $stopFill, $ts);
+        if ($size['qty'] <= 0) {
+            $this->pending = null;
+            $this->reject(implode(', ', $size['reject']));
+            return;
+        }
+        // A whole-lot order remains pending if displayed quantity cannot fill it.
+        if (min($q['ask_qty'], $q['bid_qty']) < $size['qty']) return;
+        $riskUnit = $entry - $stop;
+        $projectedBid = $q['bid'] + $c['gain'];
+        $projectedSale = max($tick, $projectedBid * (1 - $slippage));
+        $friction = $entry - $q['bid'] + ($projectedBid - $projectedSale) +
+            $this->pnl->charges($entry * $size['qty'], $projectedSale * $size['qty'], $c['exchange'], $ts) / $size['qty'];
+        if ($c['gain'] < $cfg['eng_min_edge_multiple'] * $friction ||
+            $c['gain'] - $friction < $cfg['eng_min_rr'] * ($fullPremium ? $entry : $riskUnit)) {
+            $this->pending = null;
+            $this->reject('edge too small at executable entry');
+            return;
+        }
+        $this->pending = null;
+        $this->risk->onEntry($c + ['entry' => $entry, 'entry_ts' => $ts, 'qty' => $size['qty'],
+            'risk_rs' => $size['risk_rs'], 'sl' => $stop, 'sl0' => $stop, 'risk_unit' => $riskUnit,
+            'target' => $entry + $cfg['eng_target_r'] * $riskUnit, 'peak' => $entry, 'activated' => false,
+            'und_inval' => $c['invalidation'], 'move_u' => $c['atr_u'] * sqrt($cfg['eng_expected_hold_min']),
+            'managed_quote_ts' => $q['quote_ts']]);
+    }
+
+    private function manage(array $books, array $underlying, int $ts): void
+    {
+        $p = $this->risk->st['position'];
+        $q = $books[$p['key']] ?? [];
+        $cfg = $p['policy'];
+        if ($ts >= strtotime(date('Y-m-d', $p['expiry']) . ' 15:30:00') ||
+            !QuoteParser::fresh($q, $ts, $this->cfg['research_quote_age_sec']) || !ResearchPricing::book($q)) {
+            $this->missing++;
+            return;
+        }
+        if ($q['quote_ts'] <= $p['managed_quote_ts']) return;
+        $p['managed_quote_ts'] = $q['quote_ts'];
+        $future = $underlying[$p['index']] ?? [];
+        $under = QuoteParser::fresh($future, $ts, $this->cfg['research_quote_age_sec']) ? $future['ltp'] : null;
+        $decision = ProfitProtectionEngine::decide($cfg, $this->pnl, $p, ['ts' => $ts, 'ltp' => $q['bid'], 'und' => $under]);
+        if ($q['bid'] <= $p['sl']) $this->exitReason ??= $p['sl'] > $p['sl0'] ? 'trailing stop' : 'initial stop';
+        if ($decision['action'] === 'exit') $this->exitReason ??= $decision['reason'];
+        if ($this->exitReason !== null && $q['bid_qty'] >= $p['qty']) {
+            $tick = $p['tick'];
+            $price = max($tick, floor($q['bid'] * (1 - $cfg['eng_paper_slippage_pct'] / 100) / $tick + 1e-9) * $tick);
+            $trade = array_intersect_key($p, array_flip(['profile', 'symbol', 'index', 'expiry', 'entry',
+                'entry_ts', 'signal_ts', 'qty', 'exchange', 'risk_rs'])) +
+                ['exit' => $price, 'exit_ts' => $ts, 'ts' => $ts, 'reason' => $this->exitReason];
+            $trade += $this->pnl->record($trade);
+            $this->trades[] = $trade;
+            $this->risk->onExit($trade['net'], $ts);
+            $this->exitReason = null;
+            return;
+        }
+        if ($this->exitReason !== null) $this->missing++;
+        $p = $decision['pos'];
+        if ($this->exitReason === null && $decision['action'] === 'move_sl') $p['sl'] = $decision['new_sl'];
+        $this->risk->onPositionUpdate($p);
+    }
+
+    public function report(): array
+    {
+        $rejected = $this->rejects;
+        if ($this->pending !== null) $rejected['unfilled at end of recording'] = 1;
+        arsort($rejected);
+        $position = $this->risk->st['position'];
+        return ['capital' => $this->cfg['total_capital'], 'signals' => $this->signals,
+            'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades,
+            'missing_execution_observations' => $this->missing,
+            'unresolved' => $position === null ? null : array_intersect_key($position,
+                array_flip(['profile', 'symbol', 'entry', 'entry_ts', 'qty', 'risk_rs'])),
+            'rejections' => $rejected];
+    }
+}

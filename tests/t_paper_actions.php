@@ -82,6 +82,8 @@ $snapshot = json_encode(['ts' => strtotime("$day 11:58"), 'idx' => ['SENSEX' => 
 $decisions = "{\"type\":\"candidate\",\"reason\":\"spread too wide\"}\n{\"type\":\"exit\",\"net\":42}\n";
 file_put_contents("$root/source/data/snapshots/{$day}.jsonl", $snapshot);
 file_put_contents("$root/source/logs/decisions_{$day}.jsonl", $decisions);
+$research = '{"coverage":{"stream_rows":0},"profiles":{"opening":{"metrics":{"n":0}}}}';
+file_put_contents("$root/source/logs/research_{$day}.json", $research);
 paperActionsPack($box, $state, $day, 0, "$root/source");
 checkCloud('encryption hides paper position and console data',
     !str_contains((string)file_get_contents($box), 'private console') && !str_contains((string)file_get_contents($box), '"qty":65'));
@@ -97,6 +99,8 @@ checkCloud('encrypted checkpoint preserves OI, premium, volume, book depth, deci
     file_get_contents("$root/restore/data/snapshots/{$day}.jsonl") === $snapshot
     && file_get_contents("$root/restore/logs/decisions_{$day}.jsonl") === $decisions
     && file_get_contents("$root/restore/logs/daily_ledger_{$day}.json") === '{"net_pnl":42}');
+checkCloud('optional research report round-trips in the encrypted checkpoint',
+    file_get_contents("$root/restore/logs/research_{$day}.json") === $research);
 paperActionsPack($box, $state, $day, 1, "$root/source");
 checkCloud('failed morning without terminal proof cannot recover',
     cloudRejects(fn() => paperActionsRestore($box, $state, "$root/incomplete", $day, '400'))

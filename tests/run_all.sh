@@ -30,7 +30,7 @@ else
     echo "FAIL PHP syntax"
 fi
 
-for test in t_indicators t_greeks_pnl t_exec t_live_access t_engine_sim t_runtime t_paper_actions t_recorder; do
+for test in t_indicators t_greeks_pnl t_exec t_live_access t_engine_sim t_runtime t_paper_actions t_recorder t_research; do
     printf "\n== %s\n" "$test"
     if "$PHP" -d memory_limit=1G -d zend.exception_ignore_args=1 \
         -d display_errors=stderr -d log_errors=0 -d allow_url_fopen=0 \

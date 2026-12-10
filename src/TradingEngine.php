@@ -270,10 +270,24 @@ class TradingEngine
             $sell = $bid !== null ? roundToTick(max($tick, $bid * (1 - $slippage)), $tick) : null;
             $charges = $required !== null && $bid !== null && $lot > 0
                 ? $this->pnl->charges($required, $sell * $lot, $this->access->exchange($row['index']), 'opt', $ts) : null;
+            // The risk check reports the streak before cooldown. Require cooldown to have elapsed.
+            $lastExit = $this->risk->st['last_exit_ts'];
+            $futureQuoteTs = $this->md->idx[$row['index']]['quote_ts'];
+            $lossGuardShadow = $reasons === ['max consecutive losses'] &&
+                $lastExit > 0 && $ts - $lastExit >= $this->cfg['eng_cooldown_min'] * 60 &&
+                QuoteParser::fresh(['quote_ts' => $futureQuoteTs, 'ltp' => $item['F']], $ts, $this->cfg['quote_max_age_sec']) &&
+                QuoteParser::fresh(['quote_ts' => $c['quote_ts'], 'ltp' => $c['ltp']], $ts, $this->cfg['quote_max_age_sec']) &&
+                $c['spread_known'] && $c['ask_qty'] >= $item['review']['size']['qty'] &&
+                $c['bid_qty'] >= $item['review']['size']['qty'];
             $this->log->decision('candidate', [
                 'date' => date('Y-m-d', $ts), 'index' => $row['index'], 'symbol' => $c['symbol'],
                 'direction' => $c['type'], 'strike' => $c['strike'], 'expiry' => date('Y-m-d', $c['expiry']),
                 'premium' => $c['ltp'], 'lot' => $c['lot'],
+                'option_token' => $c['token'], 'loss_guard_shadow' => $lossGuardShadow,
+                'option_book' => ['ts' => $c['quote_ts'], 'bid' => $bid, 'ask' => $ask,
+                    'bid_qty' => $c['bid_qty'], 'ask_qty' => $c['ask_qty']],
+                'pricing_future' => ['token' => $this->md->idx[$row['index']]['future_token'] ?? null,
+                    'ltp' => $item['F'], 'ts' => $futureQuoteTs],
                 'one_lot_at_ask_inr' => $ask !== null ? round($ask * $lot, 2) : null,
                 'capital_inr' => ['one_lot_premium_with_slippage' => $required, 'current_book_round_trip_charges' => $charges,
                     'available' => $availableCapital, 'unused_exposure' => $availableExposure,

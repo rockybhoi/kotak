@@ -87,14 +87,18 @@ check('paper entries submit buy limits and protective SL limits', count(array_fi
 check('no position left in persisted state', json_decode(file_get_contents("{$cfg['data_folder']}/engine_state.json"), true)['position'] === null);
 if ($fallback !== null) {
     [$signalTs, $series, $chain] = $fallback;
+    foreach ($chain as &$contract) {
+        $contract['q']['bid_qty'] = $contract['q']['ask_qty'] = 1000;
+    }
+    unset($contract);
     $fixtureAccess = new class($chain) {
         public function __construct(private array $rows) {}
         public function chain($name, $ts, $F): array { return $name === 'SENSEX' ? $this->rows : []; }
         public function exchange($name): string { return 'NSE'; }
     };
-    foreach (['baseline', 'shadow', 'affordable', 'oi', 'expired', 'shutdown'] as $profile) {
+    foreach (['baseline', 'shadow', 'affordable', 'oi', 'expired', 'shutdown', 'streak', 'streak_cooldown'] as $profile) {
         $fixtureCfg = array_replace($cfg, ['replay_strategy' => match ($profile) {
-            'baseline', 'shadow' => 'baseline', 'affordable' => 'affordable', default => 'oi',
+            'baseline', 'shadow' => 'baseline', 'affordable', 'streak', 'streak_cooldown' => 'affordable', default => 'oi',
         }, 'shadow_affordable_selection' => $profile === 'shadow',
             'replay_legacy_cost_model' => true]);
         $fixtureLog = new TradingLogger($fixtureCfg, $profile, true);
@@ -109,6 +113,10 @@ if ($fallback !== null) {
         ];
         $fixturePnl = new PnLCalculator($fixtureCfg, false);
         $fixtureRisk = new RiskManagementEngine($fixtureCfg, $fixturePnl);
+        if (str_starts_with($profile, 'streak')) {
+            $fixtureRisk->st['consec_losses'] = $cfg['eng_max_consecutive_losses'];
+            $fixtureRisk->st['last_exit_ts'] = $signalTs - ($profile === 'streak' ? $cfg['eng_cooldown_min'] * 60 : 1);
+        }
         $fixtureExec = new OrderExecutionService($fixtureCfg, null, $fixtureLog);
         $fixtureEngine = new TradingEngine($fixtureCfg, $fixtureMd, $fixtureAccess, $fixtureExec, $fixtureRisk, $fixturePnl, $fixtureLog, ['NIFTY', 'SENSEX']);
         $entryTime = match ($profile) {
@@ -127,6 +135,13 @@ if ($fallback !== null) {
             check("{$profile}: candidate audit includes the exact final rejection and capital estimate",
                 count(array_filter($decisions, fn($row) => ($row['type'] ?? '') === 'candidate'
                     && in_array($reason, $row['reasons'], true) && $row['one_lot_at_ask_inr'] > 0)) === 1);
+        }
+        if (str_starts_with($profile, 'streak')) {
+            $decisions = array_map(fn($line) => json_decode($line, true), $fixtureLog->mem);
+            $observed = array_filter($decisions, fn($row) => !empty($row['loss_guard_shadow']));
+            check("{$profile}: audit requires fresh quotes and elapsed cooldown without entering",
+                (bool)$observed === ($profile === 'streak') && $fixtureEngine->position() === null &&
+                (!$observed || reset($observed)['option_book']['ask_qty'] === 1000));
         }
         check("{$profile}: correct entry outcome after index ranking and final entry guard",
             in_array($profile, ['oi', 'affordable'], true) ? ($fixtureEngine->position()['index'] ?? '') === 'SENSEX' : $fixtureEngine->position() === null);

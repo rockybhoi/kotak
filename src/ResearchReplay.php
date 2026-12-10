@@ -1,0 +1,220 @@
+<?php
+class ResearchReplay
+{
+    public static function dailyReport(array $cfg, string $day): array
+    {
+        $path = $cfg['data_folder'] . "/snapshots/$day.jsonl";
+        if (!is_file($path)) $path .= '.gz';
+        $baseline = BacktestingEngine::loadDay($path);
+        if (!$baseline) throw new RuntimeException('No market snapshots for the research report.');
+        $stream = $cfg['data_folder'] . "/research_$day.jsonl";
+        $report = self::runDay($cfg, is_file($stream) ? self::stream($stream) : $baseline);
+        $scans = BacktestingEngine::withRecordedScans($baseline, $cfg['log_folder'] . "/decisions_$day.jsonl", $day);
+        foreach (['affordable', 'price', 'oi', 'premium', 'combined'] as $profile) {
+            $result = BacktestingEngine::runDay(array_replace($cfg, ['replay_strategy' => $profile]), $scans);
+            $report['existing_replay'][$profile] = ['metrics' => BacktestingEngine::metrics($result['trades']),
+                'unresolved' => $result['unresolved'], 'missing_execution_observations' => $result['missing_quotes'],
+                'rejections' => array_slice($result['skips'], 0, 5, true)];
+        }
+        return $report;
+    }
+
+    public static function summary(array $report): string
+    {
+        $coverage = $report['coverage'];
+        $lines = ['EXPERIMENTAL SIMULATION | ' . $coverage['chain_rows'] . ' chain rows, ' . $coverage['stream_rows'] . ' stream rows'];
+        foreach (($report['profiles'] + ($report['existing_replay'] ?? [])) as $name => $profile) {
+            $m = $profile['metrics'];
+            $top = array_key_first($profile['rejections']);
+            $lines[] = sprintf('%s | net %.2f | fees %.2f | DD %.2f | n %d | unresolved %d | missing %d%s%s',
+                $name, $m['total_net'] ?? 0, $m['charges'] ?? 0, $m['max_drawdown'] ?? 0, $m['n'],
+                $profile['unresolved'] ? 1 : 0, $profile['missing_execution_observations'],
+                isset($profile['signals']) ? ' | offers ' . $profile['signals'] : '',
+                $top === null ? '' : " | $top (" . $profile['rejections'][$top] . ')');
+        }
+        return implode("\n", $lines);
+    }
+
+    public static function writeInstrumentPlan(InstrumentMasterService $master, string $path, string $day): void
+    {
+        $indices = [];
+        foreach ($master->indices() as $name) {
+            $indices[$name] = ['segment' => $master->segmentOf($name), 'future' => $master->nearestFuture($name)['token'],
+                'options' => array_map(fn($option) => [
+                    'tk' => $option['token'], 's' => $option['symbol'], 'k' => $option['strike'], 't' => $option['type'],
+                    'l' => $option['lot'], 'e' => $option['expiry'], 'tick' => $option['tick'],
+                ], $master->options($name))];
+        }
+        atomicWrite($path, json_encode(['day' => $day, 'indices' => $indices], JSON_THROW_ON_ERROR));
+    }
+
+    public static function stream(string $path): Generator
+    {
+        $source = fopen($path, 'rb');
+        if ($source === false) throw new RuntimeException('Research recording is unreadable.');
+        try {
+            while (($line = fgets($source)) !== false) {
+                $row = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
+                if (!is_int($row['ts'] ?? null) || !is_array($row['idx'] ?? null)) {
+                    throw new RuntimeException('Invalid research recording row.');
+                }
+                yield $row;
+            }
+        } finally {
+            fclose($source);
+        }
+    }
+
+    public static function runDay(array $cfg, iterable $lines): array
+    {
+        $cfg['research_quote_age_sec'] ??= min(15, $cfg['quote_max_age_sec']);
+        $cfg['research_pair_skew_sec'] ??= 2;
+        $cfg['research_stream_gap_sec'] ??= 15;
+        $portfolios = [];
+        $policies = [];
+        foreach (ResearchSignals::PROFILES as $profile) {
+            $policies[$profile] = ResearchSignals::policy($cfg, $profile);
+            $portfolios[$profile] = new ResearchPortfolio($policies[$profile]);
+        }
+        $combined = array_replace($cfg, ['eng_entry_start' => ResearchSignals::OPEN, 'eng_entry_end' => ResearchSignals::HERO_EXIT]);
+        $portfolios['combined_new'] = new ResearchPortfolio($combined);
+        $pnl = new PnLCalculator($cfg, false);
+        $bars = $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = $previousClose = [];
+        $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
+        $dates = [];
+        foreach ($lines as $row) {
+            $ts = $row['ts'];
+            if ($ts < $lastTs) throw new InvalidArgumentException('Research recordings must be in receipt order.');
+            $lastTs = $ts;
+            $rows++;
+            $dates[date('Y-m-d', $ts)] = true;
+            if (count($dates) > 1) throw new InvalidArgumentException('Research runDay requires one trading date.');
+            $stream = ($row['research_stream'] ?? null) === 'kotak-sfeed';
+            if ($stream) $streamRows++;
+            if ($stream && !empty($row['research_reset'])) {
+                $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = [];
+                foreach ($portfolios as $portfolio) $portfolio->feedReset();
+                continue;
+            }
+            $changed = [];
+            foreach ($row['idx'] as $index => $market) {
+                if (!in_array($index, $cfg['eng_indices'], true)) continue;
+                if (isset($market['pc'])) $previousClose[$index] = $market['pc'];
+                $bar = $market['c'] ?? null;
+                $open = strtotime(date('Y-m-d', $ts) . ' ' . ResearchSignals::OPEN);
+                if ($bar !== null && $bar['t'] >= $open && $bar['t'] + 60 <= $ts &&
+                    (!isset($bars[$index]) || $bar['t'] > array_key_last($bars[$index]))) {
+                    $bars[$index][$bar['t']] = $bar + ['v' => null];
+                    $changed[$index] = true;
+                }
+                $future = $market['fq'] ?? [];
+                if (QuoteParser::fresh($future, $ts, $cfg['research_quote_age_sec']) &&
+                    $future['quote_ts'] > ($underlying[$index]['quote_ts'] ?? 0)) $underlying[$index] = $future;
+                if (isset($market['ch'])) $chainRows++;
+                if (!$stream && isset($market['ch'])) $chains[$index] = [];
+                foreach ($market['ch'] ?? [] as $contract) {
+                    $q = $contract['q'];
+                    if (!QuoteParser::fresh($q, $ts, $cfg['research_quote_age_sec'])) continue;
+                    $key = $index . '|' . $contract['tk'];
+                    if ($q['quote_ts'] < ($books[$key]['quote_ts'] ?? 0)) continue;
+                    $chains[$index][$key] = $contract;
+                    if ($q === ($books[$key] ?? null)) { $duplicates++; continue; }
+                    $books[$key] = $q;
+                    if (!ResearchPricing::book($q)) continue;
+                    if ($stream && $q['quote_ts'] > ($lastStream[$key] ?? 0)) {
+                        $gap = $q['quote_ts'] - ($lastStream[$key] ?? 0);
+                        $dense[$key] = $gap <= $cfg['research_stream_gap_sec'] ? ($dense[$key] ?? 0) + 1 : 1;
+                        $lastStream[$key] = $q['quote_ts'];
+                    }
+                    $series = $premiums[$key] ?? [];
+                    $series[$q['quote_ts']] = ['ts' => $q['quote_ts'], 'mid' => ($q['ask'] + $q['bid']) / 2];
+                    $premiums[$key] = array_slice($series, -4, null, true);
+                    if ($stream) $changed[$index] = true;
+                }
+            }
+            if (isset($row['position_quote'])) {
+                $sample = $row['position_quote'];
+                $key = $sample['index'] . '|' . $sample['token'];
+                $q = $sample['q'];
+                if (QuoteParser::fresh($q, $ts, $cfg['research_quote_age_sec']) &&
+                    $q['quote_ts'] >= ($books[$key]['quote_ts'] ?? 0)) $books[$key] = $q;
+            }
+            foreach ($portfolios as $portfolio) $portfolio->observe($books, $underlying, $ts);
+            $best = $groups = [];
+            foreach ($changed as $index => $_) {
+                $scanInterval = $stream ? 5 : 60;
+                if ($ts - ($lastScan[$index] ?? 0) < $scanInterval) continue;
+                $lastScan[$index] = $ts;
+                if (!QuoteParser::fresh($underlying[$index] ?? [], $ts, $cfg['research_quote_age_sec'])) continue;
+                $chain = array_filter($chains[$index] ?? [],
+                    fn($contract) => QuoteParser::fresh($contract['q'], $ts, $cfg['research_quote_age_sec']));
+                foreach ($chain as $key => $contract) {
+                    $series = array_filter($premiums[$key] ?? [], fn($sample) => $ts - $sample['ts'] <= 240);
+                    $price = null;
+                    foreach ($policies as $profile => $policy) {
+                        $clock = date('H:i:s', $ts);
+                        if ($clock < $policy['eng_entry_start'] || $clock > $policy['eng_entry_end']) continue;
+                        $expiryDay = date('Y-m-d', $contract['e']) === date('Y-m-d', $ts);
+                        if (($profile === 'hero_zero' && (!$expiryDay || $index !== 'SENSEX')) ||
+                            ($profile !== 'hero_zero' && $expiryDay &&
+                             OptionGreeksEngine::yearsToExpiry($contract['e'], $ts) * 8760 < $cfg['eng_min_expiry_hours'])) continue;
+                        if (in_array($profile, ['scalping', 'hero_zero'], true) &&
+                            (!$stream || ($dense[$key] ?? 0) < 4 || $lastStream[$key] !== $contract['q']['quote_ts'])) {
+                            $portfolios[$profile]->reject('insufficient continuous stream coverage');
+                            continue;
+                        }
+                        $dir = $contract['t'] === 'CE' ? 1 : -1;
+                        $setup = ResearchSignals::setup($profile, array_values($bars[$index] ?? []),
+                            array_values($series), $dir, $ts, $previousClose[$index] ?? null);
+                        if ($setup === null) continue;
+                        $future = $underlying[$index]['ltp'];
+                        if (($future - $setup['invalidation']) * $dir <= 0) continue;
+                        $q = $contract['q'];
+                        if (!ResearchPricing::book($q) || QuoteParser::spreadPct($q) > $cfg['eng_max_spread_pct'] ||
+                            min($q['ask_qty'], $q['bid_qty']) < $contract['l'] || $contract['l'] <= 0 || empty($contract['tick'])) {
+                            $portfolios[$profile]->reject('missing or unaffordable executable book');
+                            continue;
+                        }
+                        $price ??= ResearchPricing::reference($chain, $contract, $ts, $cfg['eng_risk_free_rate'],
+                            $cfg['research_quote_age_sec'], $cfg['research_pair_skew_sec']) ?: false;
+                        if ($price === false) {
+                            $portfolios[$profile]->reject('no valid synchronized expiry-specific pricing reference');
+                            continue;
+                        }
+                        $g = $price['greeks'];
+                        $move = $setup['atr'] * sqrt($policy['eng_expected_hold_min']) * $policy['eng_move_mult'];
+                        $gain = abs($g['delta']) * $move + 0.5 * $g['gamma'] * $move ** 2 -
+                            max(0, $g['theta_min']) * $policy['eng_expected_hold_min'];
+                        $exchange = ($cfg['eng_index_segment'][$index] ?? 'nse_fo') === 'bse_fo' ? 'BSE' : 'NSE';
+                        $friction = $q['ask'] - $q['bid'] +
+                            $pnl->costPerUnit($q['ask'], $contract['l'], $exchange, $ts) +
+                            ($q['ask'] + $q['bid'] + max(0, $gain)) * $cfg['eng_paper_slippage_pct'] / 100;
+                        if ($gain < $cfg['eng_min_edge_multiple'] * $friction) {
+                            $portfolios[$profile]->reject('modeled edge below trading costs threshold');
+                            continue;
+                        }
+                        $riskUnit = $profile === 'hero_zero' ? $q['ask'] :
+                            PositionSizingEngine::stopDistance($policy, $q['ask'], $g['delta'], $setup['atr']);
+                        $score = $setup['score'] * ($gain - $friction) / $riskUnit;
+                        $candidate = ['key' => $key, 'index' => $index, 'symbol' => $contract['s'], 'expiry' => $contract['e'],
+                            'lot' => $contract['l'], 'tick' => $contract['tick'], 'dir' => $dir, 'profile' => $profile,
+                            'exchange' => $exchange, 'policy' => $policy, 'quote_ts' => $q['quote_ts'],
+                            'limit' => $q['ask'] * (1 + $cfg['eng_entry_limit_buffer']), 'gain' => $gain,
+                            'invalidation' => $setup['invalidation'], 'delta' => $g['delta'], 'atr_u' => $setup['atr'], 'score' => $score];
+                        $group = $index . '|' . $dir;
+                        if ($score > ($groups[$group]['score'] ?? 0)) $groups[$group] = $candidate;
+                        if ($score > ($best[$profile]['score'] ?? 0)) $best[$profile] = $candidate;
+                    }
+                }
+            }
+            foreach ($best as $profile => $candidate) $portfolios[$profile]->offer($candidate, $ts);
+            if ($groups) {
+                usort($groups, fn($a, $b) => ($b['score'] <=> $a['score']) ?: strcmp($a['key'], $b['key']));
+                $portfolios['combined_new']->offer($groups[0], $ts);
+            }
+        }
+        return ['coverage' => ['rows' => $rows, 'chain_rows' => $chainRows,
+            'stream_rows' => $streamRows, 'repeated_quotes' => $duplicates],
+            'profiles' => array_map(fn($portfolio) => $portfolio->report(), $portfolios)];
+    }
+}

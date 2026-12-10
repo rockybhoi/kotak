@@ -58,6 +58,7 @@ function paperActionsFiles(string $day): array
         'data/telegram_offset', 'data/cloud_shutdown', 'data/health.json',
         "data/snapshots/{$day}.jsonl",
         "logs/daily_ledger_{$day}.json", "logs/engine_{$day}.log", "logs/console_{$day}.log", "logs/decisions_{$day}.jsonl",
+        "logs/research_{$day}.json",
     ];
 }
 
