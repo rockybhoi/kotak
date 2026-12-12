@@ -22,7 +22,7 @@ class PnLCalculator
             $stt = $sellVal * $c['stt_eq_sell'];
             $txn = ($buyVal + $sellVal) * $c['txn_eq'];
         } else {
-            $brk = $c['brokerage_flat'] * 2;
+            $brk = ($c['brokerage_opt'] ?? $c['brokerage_flat']) * 2;
             $sttRate = $ts !== null && date('Y-m-d', $ts) < '2026-04-01'
                 ? ($c['stt_opt_sell_pre_apr_2026'] ?? $c['stt_opt_sell']) : $c['stt_opt_sell'];
             $stt = $sellVal * $sttRate;

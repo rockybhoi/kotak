@@ -3,7 +3,7 @@ require __DIR__ . '/bootstrap.php';
 
 if (PHP_SAPI !== 'cli') exit(1);
 $cfg = loadConfig(false);
-$opt = getopt('', ['dir:', 'from:', 'to:', 'stream:', 'capital:']);
+$opt = getopt('', ['dir:', 'from:', 'to:', 'stream:', 'capital:', 'forward-report:']);
 if (isset($opt['capital'])) {
     $capital = filter_var($opt['capital'], FILTER_VALIDATE_FLOAT);
     if ($capital === false || !is_finite($capital) || $capital <= 0 || $capital > $cfg['total_capital']) {
@@ -14,8 +14,17 @@ if (isset($opt['capital'])) {
 }
 
 if (isset($opt['stream'])) {
-    echo json_encode(ResearchReplay::runDay($cfg, ResearchReplay::stream($opt['stream'])),
-        JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
+    $path = $opt['forward-report'] ?? null;
+    $progress = $path === null ? null : static function (int $ts, int $rows, array $portfolios) use ($path): void {
+        if (abs(time() - $ts) > 30) return;
+        $watch = array_values(array_unique(array_filter(array_map(fn($p) => $p->watchKey(), $portfolios))));
+        atomicWrite($path, json_encode(['as_of' => $ts, 'stream_rows' => $rows, 'watch' => $watch,
+            'available_capital' => $portfolios['combined_new']->availableCapital($ts)],
+            JSON_THROW_ON_ERROR));
+    };
+    $result = ResearchReplay::runDay($cfg, ResearchReplay::stream($opt['stream']), $progress);
+    if ($path !== null) atomicWrite($path . '.final', json_encode($result, JSON_THROW_ON_ERROR));
+    else echo json_encode($result, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
     exit;
 }
 

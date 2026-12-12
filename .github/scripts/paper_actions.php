@@ -59,6 +59,7 @@ function paperActionsFiles(string $day): array
         "data/snapshots/{$day}.jsonl",
         "logs/daily_ledger_{$day}.json", "logs/engine_{$day}.log", "logs/console_{$day}.log", "logs/decisions_{$day}.jsonl",
         "logs/research_{$day}.json",
+        "data/research-forward-{$day}.json.final",
         "data/research_{$day}.jsonl.gz",
     ];
 }

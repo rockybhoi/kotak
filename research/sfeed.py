@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from contextlib import asynccontextmanager
 import gzip
 from datetime import datetime, timedelta, timezone
 import json
@@ -22,13 +23,19 @@ MAX_QUOTE_AGE = 15
 class Capture:
     """Publish complete gzip members so the earlier capture survives a stopped runner."""
 
-    def __init__(self, output):
+    def __init__(self, output, forward=None):
         self.output = output
         self.pending = bytearray()
         self.written = os.fstat(output.fileno()).st_size
+        self.forward = forward
 
     def write(self, line):
         self.pending.extend(line.encode("utf-8"))
+        if self.forward is not None:
+            try:
+                self.forward.write(line.encode("utf-8"))
+            except ConnectionError:
+                self.forward = None
         if len(self.pending) >= 65536:
             self.publish()
 
@@ -89,27 +96,75 @@ class Recorder:
         self.bars = {}
         self.completed = {}
 
-    def wanted(self, pins, now):
+    def write_control(self, received, directory):
+        if received == getattr(self, "control_checked", None):
+            return
+        self.control_checked = received
+        stopped = (directory / "KILL").is_file()
+        paused = (directory / "PAUSE").is_file()
+        shutdown = directory / "cloud_shutdown"
+        if shutdown.is_file():
+            try:
+                stopped = stopped or shutdown.read_text().strip() == datetime.fromtimestamp(received, IST).date().isoformat()
+            except OSError:
+                stopped = True
+        control = (paused or stopped, stopped)
+        if control != getattr(self, "control", None):
+            self.control = control
+            self.output.write(json.dumps({"ts": received, "idx": {}, "research_stream": SOURCE,
+                                          "research_paused": control[0], "research_kill": control[1]}) + "\n")
+
+    def wanted(self, pins, now, budget=8500):
         valid_pins = {key for key in pins if key in self.options and self.options[key][1]["e"] >= now}
         result = set(self.future.values()) | valid_pins
         if len(result) > MAX_TOKENS:
             raise ValueError("Pinned contracts exceed the recorder subscription limit")
-        ranked = []
+        wings = []
         for name, key in self.future.items():
             future = self.quotes.get(key)
-            if not future or now - future["quote_ts"] > MAX_QUOTE_AGE:
+            if not future or not 0 <= now - future["quote_ts"] <= MAX_QUOTE_AGE:
                 continue
             available = [(token, c) for token, (index, c) in self.options.items() if index == name and c["e"] >= now]
+            recent = self.completed.get(name, [])
+            volatility = max([bar["h"] - bar["l"] for bar in recent] or [0])
             for expiry in sorted({c["e"] for _, c in available})[:2]:
                 current = [(token, c) for token, c in available if c["e"] == expiry]
-                nearest = sorted({c["k"] for _, c in current}, key=lambda strike: (abs(strike - future["ltp"]), strike))
-                strikes = set(nearest[: 2 * self.offsets + 1])
-                ranked.extend((abs(c["k"] - future["ltp"]) / future["ltp"], token)
-                              for token, c in current if c["k"] in strikes)
-        for _, key in sorted(ranked):
-            if len(result) == MAX_TOKENS:
-                break
-            result.add(key)
+                groups = {}
+                for token, contract in current:
+                    groups.setdefault(contract["k"], []).append((token, contract))
+                nearest = sorted(groups, key=lambda strike: (abs(strike - future["ltp"]), strike))
+                # Retain a calibration core for parity. Evaluate wings in rank order across indices.
+                core = nearest[: self.offsets]
+                for strike in core:
+                    keys = {token for token, _ in groups[strike]}
+                    if len(result | keys) <= MAX_TOKENS:
+                        result.update(keys)
+                if not nearest:
+                    continue
+                grid = sorted(groups)
+                step = min((b - a for a, b in zip(grid, grid[1:])), default=0)
+                radius = max(step * (2 * self.offsets), 4 * volatility)
+                for strike in nearest[self.offsets:]:
+                    distance = abs(strike - future["ltp"])
+                    if distance > radius:
+                        break
+                    keys = {token for token, _ in groups[strike]}
+                    confirmed = any(
+                        (q := self.quotes.get(token)) and 0 <= now - q["quote_ts"] <= MAX_QUOTE_AGE
+                        and q.get("ask") and q.get("bid") and q["ask"] >= q["bid"] > 0
+                        and q["ask"] * contract.get("l", 0) <= budget
+                        and min(q.get("ask_qty") or 0, q.get("bid_qty") or 0) >= contract.get("l", 0) > 0
+                        for token, contract in groups[strike])
+                    # Reserve a band of exploratory wings too, otherwise cold strikes never get quotes.
+                    wings.append((0 if confirmed else 1, distance / max(radius, 1), expiry, name, strike, keys))
+        wings.sort(key=lambda row: row[:-1])
+        exploration_limit = len(result) + (MAX_TOKENS - len(result)) // 4
+        for observed, *_, keys in wings:
+            if observed and len(result | keys) <= exploration_limit:
+                result.update(keys)
+        for *_, keys in wings:
+            if len(result | keys) <= MAX_TOKENS:
+                result.update(keys)
         return result
 
     def update(self, key, q, received):
@@ -158,8 +213,43 @@ class Recorder:
         self.write(received, {index: market})
 
     def write(self, received, market, reset=False):
-        print(json.dumps({"ts": received, "research_stream": SOURCE, "idx": market,
-                          "research_reset": reset}, allow_nan=False), file=self.output, flush=True)
+        self.output.write(json.dumps({"ts": received, "research_stream": SOURCE, "idx": market,
+                                     "research_reset": reset}, allow_nan=False) + "\n")
+        self.output.flush()
+
+
+@asynccontextmanager
+async def forward_research(args):
+    if not args.forward_report:
+        yield None
+        return
+    try:
+        child = await asyncio.create_subprocess_exec("php", "-d", "memory_limit=384M",
+            str(Path(__file__).resolve().parents[1] / "research.php"), "--stream=php://stdin",
+            "--forward-report=" + str(args.forward_report), stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+    except OSError:
+        yield None
+        return
+    try:
+        try:
+            if args.output.exists():
+                with gzip.open(args.output, "rb") as previous:
+                    while chunk := previous.read(65536):
+                        child.stdin.write(chunk)
+                        await asyncio.wait_for(child.stdin.drain(), 2)
+        except (OSError, EOFError, TimeoutError):
+            child.stdin.close()
+            yield None
+        else:
+            yield child.stdin
+    finally:
+        child.stdin.close()
+        try:
+            await asyncio.wait_for(child.wait(), 3)
+        except TimeoutError:
+            child.kill()
+            await child.wait()
 
 
 async def record(args):
@@ -184,8 +274,15 @@ async def record(args):
         raise ValueError("Research recording session has ended")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     compressed = args.session_stdin
+    async with forward_research(args) as forward:
+        await capture(args, plan, compressed, forward, url, user, auth, end,
+                      SFeedScrip, SFeedWebSocket, WsToken, NotConnectedError)
+
+
+async def capture(args, plan, compressed, forward, url, user, auth, end,
+                  SFeedScrip, SFeedWebSocket, WsToken, NotConnectedError):
     with (args.output.open("ab") if compressed else args.output.open("x", encoding="utf-8")) as handle:
-        output = Capture(handle) if compressed else handle
+        output = Capture(handle, forward) if compressed else handle
         recorder = Recorder(plan["indices"], output, args.strikes_each_side)
         ws = SFeedWebSocket(url=url, user=user, auth=auth)
 
@@ -202,7 +299,16 @@ async def record(args):
                 nonlocal subscribed
                 while time.time() < end:
                     pins = json.loads(args.pins.read_text(encoding="utf-8")) if args.pins and args.pins.exists() else []
-                    wanted = recorder.wanted({tuple(pair) for pair in pins}, int(time.time()))
+                    budget = plan.get("premium_budget", 8500)
+                    if args.forward_report and args.forward_report.exists():
+                        status = json.loads(args.forward_report.read_text(encoding="utf-8"))
+                        if 0 <= time.time() - status["as_of"] <= 30:
+                            budget = min(budget, status.get("available_capital", budget))
+                            for item in status["watch"]:
+                                index, token = item.split("|", 1)
+                                if index in recorder.future:
+                                    pins.append([recorder.future[index][0], token])
+                    wanted = recorder.wanted({tuple(pair) for pair in pins}, int(time.time()), budget)
                     try:
                         if subscribed - wanted:
                             await ws.unsubscribe_depth([WsToken(*key) for key in sorted(subscribed - wanted)])
@@ -226,7 +332,14 @@ async def record(args):
                             continue
                         quote = normalize(message, now)
                         if quote is not None:
+                            if compressed:
+                                recorder.write_control(now, args.plan.parent)
                             recorder.update(key, quote, now)
+                            if compressed and output.forward is not None:
+                                try:
+                                    await asyncio.wait_for(forward.drain(), 1)
+                                except (TimeoutError, ConnectionError):
+                                    output.forward = None
 
             async def wait_for_stop():
                 while not (args.stop_file and args.stop_file.exists()):
@@ -256,6 +369,7 @@ if __name__ == "__main__":
     parser.add_argument("--session-stdin", action="store_true", help="Read session from a private pipe and append gzip")
     parser.add_argument("--stop-file", type=Path)
     parser.add_argument("--until", default="15:30:00")
+    parser.add_argument("--forward-report", type=Path)
     try:
         asyncio.run(record(parser.parse_args()))
     except Exception as error:

@@ -147,7 +147,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $missing = array_diff($cfg['eng_indices'], $names);
     if (getenv('KOTAK_RESEARCH_PLAN') === '1') {
         try {
-            ResearchReplay::writeInstrumentPlan($master, "$data/research-plan.json", $day);
+            ResearchReplay::writeInstrumentPlan($master, "$data/research-plan.json", $day, $cfg['eng_premium_budget']);
         } catch (Throwable $e) {
             $execLog->info('Experimental SFeed instrument plan could not be written.');
         }
@@ -255,11 +255,13 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     if (getenv('KOTAK_RESEARCH_SFEED') === '1') {
         try {
             $plan = "$data/research-plan.json";
-            ResearchReplay::writeInstrumentPlan($master, $plan, $day);
+            ResearchReplay::writeInstrumentPlan($master, $plan, $day, $cfg['eng_premium_budget']);
             $feed = proc_open(['python3', '-B', __DIR__ . '/research/sfeed.py', '--plan', $plan,
-                '--output', "$data/research_$day.jsonl.gz", '--session-stdin', '--stop-file', $feedStop, '--until', $until],
+                '--output', "$data/research_$day.jsonl.gz", '--session-stdin', '--stop-file', $feedStop, '--until', $until,
+                '--forward-report', "$data/research-forward-$day.json"],
                 [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, __DIR__,
-                ['PATH' => getenv('PATH'), 'HOME' => getenv('HOME')]);
+                ['PATH' => getenv('PATH'), 'HOME' => getenv('HOME'),
+                    'KOTAK_PAPER_OPTION_BROKERAGE' => (string)$cfg['charges']['brokerage_opt']]);
             if (!is_resource($feed)) throw new RuntimeException('SFeed recorder could not start.');
             try {
                 $api->writeResearchFeedSession($pipes[0]);
@@ -390,7 +392,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     } finally {
         if (is_resource($feed)) {
             @touch($feedStop);
-            for ($attempt = 0; $attempt < 15 && proc_get_status($feed)['running']; $attempt++) usleep(100000);
+            for ($attempt = 0; $attempt < 45 && proc_get_status($feed)['running']; $attempt++) usleep(100000);
             $status = proc_get_status($feed);
             if ($status['running']) proc_terminate($feed);
             proc_close($feed);

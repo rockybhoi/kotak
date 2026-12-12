@@ -133,6 +133,19 @@ file_put_contents($archive, gzencode(json_encode($row) . "\n") .
 $stream = ResearchReplay::runDay($cfg, ResearchReplay::stream($archive));
 researchCheck('split gzip captures retain both phases and reset rows do not count as broker messages',
     $stream['coverage']['rows'] === 2 && $stream['coverage']['stream_rows'] === 0);
+$progress = [];
+$live = [['ts' => $ts, 'idx' => ['SENSEX' => ['fq' => ['quote_ts' => $ts, 'ltp' => 84400]]],
+    'research_stream' => 'kotak-sfeed']];
+ResearchReplay::runDay($cfg, $live, function ($ts, $rows, $books) use (&$progress) {
+    $progress[] = [$ts, $rows, count($books)];
+});
+researchCheck('forward progress is emitted before the input ends', $progress === [[$ts, 1, 7]]);
+$altCfg = $cfg;
+$altCfg['charges']['brokerage_opt'] = 10.0;
+$baselineFees = (new PnLCalculator($cfg, false))->charges(2000, 3000, 'BSE', 'opt', $ts);
+$altFees = (new PnLCalculator($altCfg, false))->charges(2000, 3000, 'BSE', 'opt', $ts);
+researchCheck('options brokerage changes only brokerage and its GST',
+    abs($baselineFees - $altFees - 23.6) < 0.001);
 researchCheck('portfolio Telegram summary includes capital, index and net figures',
     str_contains(PnLCalculator::portfolioSummary(['net_pnl' => -10, 'trades' => [
         ['index' => 'BANKEX', 'net' => -10, 'entry' => 30, 'qty' => 30],

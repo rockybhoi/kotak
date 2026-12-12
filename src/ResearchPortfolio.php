@@ -30,6 +30,22 @@ class ResearchPortfolio
         $this->pending = null;
     }
 
+    public function watchKey(): ?string
+    {
+        return $this->risk->st['position']['key'] ?? $this->pending['key'] ?? null;
+    }
+
+    public function availableCapital(int $ts): float
+    {
+        $reserved = $this->pending['reserved_cash'] ?? $this->risk->st['position']['reserved_cash'] ?? 0.0;
+        return max(0.0, $this->cash($ts) - $reserved);
+    }
+
+    public function emergencyExit(): void
+    {
+        if ($this->risk->st['position'] !== null) $this->exitReason = 'operator kill';
+    }
+
     public function offer(array $candidate, int $ts): void
     {
         $this->signals++;
@@ -203,7 +219,7 @@ class ResearchPortfolio
         $reserved = $this->pending['reserved_cash'] ?? $position['reserved_cash'] ?? 0.0;
         $ts = $this->trades ? end($this->trades)['ts'] : ($position['entry_ts'] ?? $this->pending['signal_ts'] ?? time());
         return ['capital' => $this->cfg['total_capital'], 'signals' => $this->signals,
-            'reserved_cash' => round($reserved, 2), 'available_capital' => round(max(0.0, $this->cash($ts) - $reserved), 2),
+            'reserved_cash' => round($reserved, 2), 'available_capital' => round($this->availableCapital($ts), 2),
             'peak_committed' => round($this->peakCommitted, 2),
             'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades, 'offers' => $this->offered,
             'missing_execution_observations' => $this->missing,

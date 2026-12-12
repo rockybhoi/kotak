@@ -21,6 +21,9 @@ class ResearchReplay
         }
         if ($status !== 'messages recorded') $report = self::runDay($cfg, $baseline);
         $report['coverage']['websocket'] = $status;
+        $forwardFile = $cfg['data_folder'] . "/research-forward-$day.json.final";
+        $forward = is_file($forwardFile) ? json_decode((string)file_get_contents($forwardFile), true) : null;
+        $report['coverage']['forward_rows'] = (int)($forward['coverage']['stream_rows'] ?? 0);
         $scans = BacktestingEngine::withRecordedScans($baseline, $cfg['log_folder'] . "/decisions_$day.jsonl", $day);
         foreach (['affordable', 'price', 'oi', 'premium', 'combined', 'allocation'] as $profile) {
             $result = BacktestingEngine::runDay(self::comparisonConfig($cfg, $profile), $scans);
@@ -46,7 +49,7 @@ class ResearchReplay
     {
         $coverage = $report['coverage'];
         $lines = ['EXPERIMENTAL SIMULATION | ' . $coverage['chain_rows'] . ' chain rows, ' . $coverage['stream_rows'] . ' stream rows'
-            . (isset($coverage['websocket']) ? ' | ' . $coverage['websocket'] : '')];
+            . (isset($coverage['websocket']) ? ' | ' . $coverage['websocket'] . ' | forward ' . $coverage['forward_rows'] : '')];
         foreach (($report['profiles'] + ($report['existing_replay'] ?? [])) as $name => $profile) {
             $m = $profile['metrics'];
             $top = array_key_first($profile['rejections']);
@@ -59,7 +62,7 @@ class ResearchReplay
         return implode("\n", $lines);
     }
 
-    public static function writeInstrumentPlan(InstrumentMasterService $master, string $path, string $day): void
+    public static function writeInstrumentPlan(InstrumentMasterService $master, string $path, string $day, float $premiumBudget = 8500): void
     {
         $indices = [];
         foreach ($master->indices() as $name) {
@@ -69,7 +72,7 @@ class ResearchReplay
                     'l' => $option['lot'], 'e' => $option['expiry'], 'tick' => $option['tick'],
                 ], $master->options($name))];
         }
-        atomicWrite($path, json_encode(['day' => $day, 'indices' => $indices], JSON_THROW_ON_ERROR));
+        atomicWrite($path, json_encode(['day' => $day, 'indices' => $indices, 'premium_budget' => $premiumBudget], JSON_THROW_ON_ERROR));
     }
 
     public static function stream(string $path): Generator
@@ -91,7 +94,7 @@ class ResearchReplay
         }
     }
 
-    public static function runDay(array $cfg, iterable $lines): array
+    public static function runDay(array $cfg, iterable $lines, ?callable $progress = null): array
     {
         $cfg['research_quote_age_sec'] ??= min(15, $cfg['quote_max_age_sec']);
         $cfg['research_pair_skew_sec'] ??= 2;
@@ -110,6 +113,8 @@ class ResearchReplay
         $indexOi = $contractOi = [];
         $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
         $dates = [];
+        $paused = false;
+        $nextProgress = 0;
         foreach ($lines as $row) {
             $ts = $row['ts'];
             if ($ts < $lastTs) throw new InvalidArgumentException('Research recordings must be in receipt order.');
@@ -119,6 +124,16 @@ class ResearchReplay
             if (count($dates) > 1) throw new InvalidArgumentException('Research runDay requires one trading date.');
             $stream = ($row['research_stream'] ?? null) === 'kotak-sfeed';
             if ($stream && $row['idx']) $streamRows++;
+            if ($stream && array_key_exists('research_paused', $row)) {
+                $paused = $row['research_paused'] === true;
+                if ($paused) {
+                    foreach ($portfolios as $portfolio) {
+                        $portfolio->feedReset();
+                        if (!empty($row['research_kill'])) $portfolio->emergencyExit();
+                    }
+                }
+                continue;
+            }
             if ($stream && !empty($row['research_reset'])) {
                 $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = [];
                 $indexOi = $contractOi = [];
@@ -173,6 +188,11 @@ class ResearchReplay
                     $q['quote_ts'] >= ($books[$key]['quote_ts'] ?? 0)) $books[$key] = $q;
             }
             foreach ($portfolios as $portfolio) $portfolio->observe($books, $underlying, $ts);
+            if ($progress !== null && $ts >= $nextProgress && $stream && $row['idx']) {
+                $nextProgress = $ts + 5;
+                $progress($ts, $streamRows, $portfolios);
+            }
+            if ($paused) continue;
             $best = $groups = [];
             foreach ($changed as $index => $_) {
                 $scanInterval = $stream ? 5 : 60;

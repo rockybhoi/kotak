@@ -5,7 +5,7 @@ import unittest
 import tempfile
 from types import SimpleNamespace
 
-from sfeed import Capture, Recorder, normalize
+from sfeed import Capture, MAX_TOKENS, Recorder, normalize
 
 
 class SFeedTests(unittest.TestCase):
@@ -59,6 +59,23 @@ class SFeedTests(unittest.TestCase):
         self.recorder.write(902, {}, reset=True)
         self.recorder.update(self.future, self.quote(960), 960)
         self.assertNotIn("c", self.rows()[-1]["idx"]["SENSEX"])
+
+    def test_expansion_uses_only_recorded_volatility_and_keeps_paired_books_bounded(self):
+        available = [
+            {"tk": f"{strike}-{side}", "e": 9000, "k": strike, "t": side, "l": 20}
+            for strike in range(83000, 86100, 100) for side in ("CE", "PE")
+        ]
+        recorder = Recorder({"SENSEX": {"segment": "bse_fo", "future": "1", "options": available}},
+                            self.output, offsets=5)
+        recorder.update(self.future, self.quote(500, price=84177), 500)
+        desired = recorder.wanted(set(), 500)
+        self.assertIn(("bse_fo", "85000-CE"), desired)
+        self.assertIn(("bse_fo", "85000-PE"), desired)
+        self.assertNotIn(("bse_fo", "85800-CE"), desired)
+        recorder.completed["SENSEX"] = [{"l": 83900, "h": 84400}]
+        widened = recorder.wanted(set(), 500)
+        self.assertIn(("bse_fo", "85800-CE"), widened)
+        self.assertLessEqual(len(widened), MAX_TOKENS)
 
     def test_duplicate_and_older_rows_are_ignored(self):
         self.recorder.update(self.future, self.quote(620, oi=50), 620)

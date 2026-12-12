@@ -96,6 +96,7 @@ jobs:
         id: check
         if: steps.prepare.outputs.start != '' || steps.prepare.outputs.check_only == 'true'
         env:
+          KOTAK_PAPER_OPTION_BROKERAGE: ${{ vars.KOTAK_PAPER_OPTION_BROKERAGE }}
           KOTAK_ACCESS_TOKEN: ${{ secrets.KOTAK_ACCESS_TOKEN }}
           KOTAK_MOBILE: ${{ secrets.KOTAK_MOBILE }}
           KOTAK_UCC: ${{ secrets.KOTAK_UCC }}
@@ -132,6 +133,7 @@ jobs:
           PAPER_DAY: ${{ steps.prepare.outputs.day }}
           PAPER_UNTIL: ${{ steps.prepare.outputs.until }}
           KOTAK_RESEARCH_EOD: ${{ vars.KOTAK_RESEARCH_EOD }}
+          KOTAK_PAPER_OPTION_BROKERAGE: ${{ vars.KOTAK_PAPER_OPTION_BROKERAGE }}
           KOTAK_RESEARCH_SFEED: ${{ steps.sfeed.outcome == 'success' && '1' || '0' }}
         run: exec bash .github/scripts/paper-session.sh run
       - name: Encrypt session checkpoint and logs

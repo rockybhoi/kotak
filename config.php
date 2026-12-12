@@ -22,6 +22,12 @@ $credentials = $configCredentials ?? (static function (): array {
     return $values;
 })();
 
+$paperBrokerage = getenv('KOTAK_PAPER_OPTION_BROKERAGE');
+$paperBrokerage = $paperBrokerage === false || $paperBrokerage === '' ? 20.0 : filter_var($paperBrokerage, FILTER_VALIDATE_FLOAT);
+if ($paperBrokerage === false || !is_finite($paperBrokerage) || $paperBrokerage < 0) {
+    throw new RuntimeException('Invalid paper options brokerage amount.');
+}
+
 return $credentials + [
     // ---------- Global ----------
     'paper_trade'          => true,    // This build requires paper mode
@@ -142,6 +148,7 @@ return $credentials + [
     // charges (verify with Kotak/exchange schedule - rates badalte rehte hain)
     'charges' => [
         'brokerage_flat'   => 20.0,
+        'brokerage_opt'    => $paperBrokerage, // Per executed leg, confirm the account tariff before overriding.
         'stt_opt_sell'     => 0.0015,  // NSE/FA TAX 73524, effective 2026-04-01
         'stt_opt_sell_pre_apr_2026' => 0.001,
         'stt_eq_sell'      => 0.00025,
