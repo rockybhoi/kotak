@@ -66,6 +66,7 @@ return $credentials + [
     //  backtest.php (in-sample/out-of-sample) se calibrate karo, phir hi live socho.
     // =====================================================================
     'eng_indices'          => ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'],
+    'research_additional_indices' => ['BANKEX'], // Discover via the instrument master for research.
     'eng_index_segment'    => ['SENSEX' => 'bse_fo', 'BANKEX' => 'bse_fo'], // baaki sab nse_fo
     'eng_max_exposure_pct' => 0.5,     // capital ka max itna % open option premium me
     'eng_premium_budget'   => 8500,    // ek trade me max premium cost (1 lot)

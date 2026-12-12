@@ -1,7 +1,7 @@
 <?php
 class ResearchSignals
 {
-    public const PROFILES = ['opening', 'scalping', 'hero_zero', 'reversal'];
+    public const PROFILES = ['opening', 'scalping', 'hero_zero', 'reversal', 'price_action', 'oi_momentum'];
     public const OPEN = '09:15:00';
     // Conservative paper research buffer before the modeled 15:30 expiry.
     public const HERO_EXIT = '15:25:00';
@@ -9,7 +9,7 @@ class ResearchSignals
     public static function policy(array $cfg, string $profile): array
     {
         $hold = match ($profile) {
-            'opening' => 10, 'scalping' => 5, 'hero_zero' => 3, 'reversal' => 8,
+            'opening' => 10, 'scalping' => 5, 'hero_zero' => 3, 'reversal' => 8, 'price_action', 'oi_momentum' => 15,
         };
         if ($profile === 'opening') {
             $cfg['eng_entry_start'] = '09:30:00';
@@ -98,6 +98,9 @@ class ResearchSignals
             // Confirm a failed premium breakdown, followed by a higher low and a reclaim.
             $emaPremium = 0.5 * $c + 0.25 * $b + 0.25 * $a;
             if ($b >= $a || $c <= $b || $c >= $a || $d <= max($a, $emaPremium) || $accel < 0) return null;
+        } elseif (in_array($profile, ['price_action', 'oi_momentum'], true)) {
+            if ((!$breakout && !$reclaim) || $accel <= 0 || $premiumAccel <= 0 ||
+                abs($last['c'] - $prior['c']) > $atr) return null;
         } else {
             return null;
         }

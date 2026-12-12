@@ -34,7 +34,9 @@ if (!$days) {
 if (isset($opt['compare'])) {
     $reports = [];
     $profiles = [];
-    foreach (['baseline', 'affordable', 'price', 'oi', 'premium', 'combined'] as $mode) $profiles[$mode] = ['replay_strategy' => $mode];
+    foreach (['baseline', 'affordable', 'price', 'oi', 'premium', 'combined', 'allocation'] as $mode) {
+        $profiles[$mode] = ResearchReplay::comparisonConfig($cfg, $mode);
+    }
     foreach (isset($opt['edge-multipliers']) ? explode(',', $opt['edge-multipliers']) : [] as $edge) {
         if (!is_numeric($edge) || (float)$edge < 1 || !is_finite((float)$edge)) {
             fwrite(STDERR, "Edge multipliers must be finite numbers >= 1.\n"); exit(1);

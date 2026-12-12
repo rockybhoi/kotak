@@ -83,6 +83,8 @@ $candidate = ['key' => 'SENSEX|1', 'index' => 'SENSEX', 'symbol' => 'TEST', 'pro
 $virtual = new ResearchPortfolio($policy);
 $isolated = new ResearchPortfolio($policy);
 $virtual->offer($candidate, $ts);
+researchCheck('pending entry reserves premium and modeled fees exactly once',
+    $virtual->report()['reserved_cash'] > 620 && $virtual->report()['available_capital'] < $cfg['total_capital'] - 620);
 $under = fn(int $at): array => ['SENSEX' => ['quote_ts' => $at, 'ltp' => 84500]];
 $virtual->observe(['SENSEX|1' => $q(29.9, 30, $ts)], $under($ts), $ts);
 $virtual->observe(['SENSEX|1' => $q(29.9, 30, $ts + 1, 19)], $under($ts + 1), $ts + 1);
@@ -96,6 +98,8 @@ $virtual->observe(['SENSEX|1' => $q(18, 18.1, $ts + 4)], $under($ts + 4), $ts + 
 $trade = $virtual->report()['trades'][0] ?? [];
 researchCheck('latched stop fills from a later bid and includes charges',
     ($trade['reason'] ?? '') === 'initial stop' && $trade['exit'] < 18 && $trade['net'] < $trade['gross']);
+researchCheck('closed position releases reservation and realized losses reduce reusable cash',
+    $virtual->report()['reserved_cash'] == 0 && abs($virtual->report()['available_capital'] - $cfg['total_capital'] - $trade['net']) < 0.01);
 
 $isolated->offer($candidate, $ts);
 $isolated->feedReset();
@@ -115,3 +119,21 @@ researchCheck('Hero Zero rejects a lot whose full premium and costs exceed exist
 $none = ResearchReplay::runDay($cfg, []);
 researchCheck('report keeps paper results separate and flags coverage', str_contains(ResearchReplay::summary($none),
     'EXPERIMENTAL SIMULATION | 0 chain rows, 0 stream rows'));
+$allocation = ResearchReplay::comparisonConfig($cfg, 'allocation');
+$risk = new RiskManagementEngine($allocation, new PnLCalculator($allocation, false));
+$risk->st['trades'] = $cfg['eng_max_trades_session'];
+researchCheck('allocation continues beyond baseline count with original exposure and capital',
+    $risk->canEnter($ts, 0)[0] && $allocation['eng_premium_budget'] <= $cfg['total_capital'] * $cfg['eng_max_exposure_pct']);
+$risk->st['consec_losses'] = $cfg['eng_max_consecutive_losses'];
+researchCheck('allocation still stops at the consecutive-loss guard', !$risk->canEnter($ts, 0)[0]);
+$archive = $cfg['data_folder'] . '/stream.jsonl.gz';
+$row = ['ts' => $ts, 'idx' => [], 'research_stream' => 'kotak-sfeed', 'research_reset' => true];
+file_put_contents($archive, gzencode(json_encode($row) . "\n") .
+    gzencode(json_encode(array_replace($row, ['ts' => $ts + 1])) . "\n"));
+$stream = ResearchReplay::runDay($cfg, ResearchReplay::stream($archive));
+researchCheck('split gzip captures retain both phases and reset rows do not count as broker messages',
+    $stream['coverage']['rows'] === 2 && $stream['coverage']['stream_rows'] === 0);
+researchCheck('portfolio Telegram summary includes capital, index and net figures',
+    str_contains(PnLCalculator::portfolioSummary(['net_pnl' => -10, 'trades' => [
+        ['index' => 'BANKEX', 'net' => -10, 'entry' => 30, 'qty' => 30],
+    ]], 20000), "INR 20000.00 to 19990.00 | 0 wins, 1 non-wins | DD 10.00 | peak premium 900.00\nIndex net INR BANKEX -10.00"));

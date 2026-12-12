@@ -65,7 +65,8 @@ class RiskManagementEngine
         if ($this->st['position'] !== null) return [false, 'position already open'];
         $net = $this->pnl->dayNet($ts);
         if ($net <= -$this->cfg['max_daily_loss']) return [false, "daily loss limit hit (net {$net})"];
-        if ($this->st['trades'] >= $this->cfg['eng_max_trades_session']) return [false, 'max trades/session'];
+        $tradeLimit = $this->cfg['eng_max_trades_session'];
+        if ($tradeLimit !== null && $this->st['trades'] >= $tradeLimit) return [false, 'max trades/session'];
         if ($this->st['consec_losses'] >= $this->cfg['eng_max_consecutive_losses']) return [false, 'max consecutive losses'];
         if ($ts - $this->st['last_exit_ts'] < $this->cfg['eng_cooldown_min'] * 60 && $this->st['last_exit_ts'] > 0) return [false, 'cooldown after exit'];
         if ($openExposure > $this->cfg['total_capital'] * $this->cfg['eng_max_exposure_pct']) return [false, 'exposure limit'];

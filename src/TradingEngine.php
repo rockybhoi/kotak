@@ -400,7 +400,12 @@ class TradingEngine
             'entry' => $entry, 'qty' => $qty, 'sl' => $sl, 'target' => $pos['target'], 'risk_rs' => $size['risk_rs'], 'cost' => round($entry * $qty, 2),
             'fill_estimated' => !empty($fill['estimated']), 'partial' => !empty($fill['partial']),
         ], $ts);
-        $this->log->notify("🚀 <b>ENTRY</b> {$best['symbol']}\nIndex {$top['index']} | " . Telegram::esc($top['regime']['regime']) . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nRisk ₹" . round($slDist * $qty) . " | Confidence {$ev['confidence']}", false);
+        $cost = round($entry * $qty, 2);
+        $fees = $this->pnl->charges($cost, $pos['target'] * $qty, $pos['exchange'], 'opt', $ts);
+        $available = round(max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)) - $cost - $fees), 2);
+        $this->log->notify("🚀 <b>BASELINE ENTRY</b> {$top['index']} {$best['symbol']}\n" . Telegram::esc($top['regime']['regime'] . ' / ' . $top['reasons'][0])
+            . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nPremium INR {$cost} | Fees at target INR {$fees} | Available INR {$available}"
+            . "\nModeled risk INR {$size['risk_rs']} | Signal score {$ev['confidence']} (uncalibrated)", false);
         if (empty($st['ok'])) {
             $this->log->alert('Protective SL place nahi hua (' . ($st['reason'] ?? '') . '). Position turant exit kar raha hu.');
             $t = $this->monitor->close($pos, $best['ltp'], $q['bid'] ?? null, 'SL placement failed - safety exit', $ts);

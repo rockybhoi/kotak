@@ -104,6 +104,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: bash .github/scripts/paper-session.sh check
+      - name: Install optional research feed
+        if: steps.prepare.outputs.start != '' && vars.KOTAK_RESEARCH_SFEED == '1'
+        id: sfeed
+        continue-on-error: true
+        timeout-minutes: 2
+        run: python3 -m pip install --disable-pip-version-check --quiet kotakneoapi==3.0.13
       - name: Register session start before launching engine
         id: marker
         if: steps.prepare.outputs.start != ''
@@ -126,6 +132,7 @@ jobs:
           PAPER_DAY: ${{ steps.prepare.outputs.day }}
           PAPER_UNTIL: ${{ steps.prepare.outputs.until }}
           KOTAK_RESEARCH_EOD: ${{ vars.KOTAK_RESEARCH_EOD }}
+          KOTAK_RESEARCH_SFEED: ${{ steps.sfeed.outcome == 'success' && '1' || '0' }}
         run: exec bash .github/scripts/paper-session.sh run
       - name: Encrypt session checkpoint and logs
         id: pack

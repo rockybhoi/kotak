@@ -131,14 +131,14 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $heartbeat('loading instrument master');
     try {
         $masterStart = microtime(true);
-        $master->load($cfg['eng_indices'], $execLog);
+        $master->load(array_values(array_unique([...$cfg['eng_indices'], ...$cfg['research_additional_indices']])), $execLog);
         $execLog->info('Instrument master milliseconds: ' . (int)((microtime(true) - $masterStart) * 1000));
     } catch (Throwable $e) {
         $heartbeat('instrument master failed', checkpointReady: true);
         $execLog->alert('PAPER startup failed while loading the instrument master.');
         throw $e;
     }
-    $names = $master->indices();
+    $names = array_values(array_intersect($master->indices(), $cfg['eng_indices']));
     if (!$names) {
         $heartbeat('instrument master unavailable', checkpointReady: true);
         $execLog->alert('PAPER startup failed. No usable index contracts were found.');
@@ -250,6 +250,32 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         . "\nOI awaiting market data | recorder writable | risk " . ($cloud ? 'reconciled' : 'loaded')
         . " | paper capital before exposure INR {$capital}" . ($position ? ' | resumed paper position' : '')));
 
+    $feed = null;
+    $feedStop = "$data/research-stop-$runId";
+    if (getenv('KOTAK_RESEARCH_SFEED') === '1') {
+        try {
+            $plan = "$data/research-plan.json";
+            ResearchReplay::writeInstrumentPlan($master, $plan, $day);
+            $feed = proc_open(['python3', '-B', __DIR__ . '/research/sfeed.py', '--plan', $plan,
+                '--output', "$data/research_$day.jsonl.gz", '--session-stdin', '--stop-file', $feedStop, '--until', $until],
+                [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, __DIR__,
+                ['PATH' => getenv('PATH'), 'HOME' => getenv('HOME')]);
+            if (!is_resource($feed)) throw new RuntimeException('SFeed recorder could not start.');
+            try {
+                $api->writeResearchFeedSession($pipes[0]);
+            } finally {
+                fclose($pipes[0]);
+            }
+            $execLog->info('Experimental SFeed recorder launched. Coverage awaits fresh messages.');
+        } catch (Throwable $e) {
+            if (is_resource($feed)) {
+                proc_terminate($feed);
+                proc_close($feed);
+            }
+            $feed = null;
+            $execLog->info('Experimental SFeed startup unavailable. REST remains active.');
+        }
+    }
     try {
         while (!$stopRequested() && date('Y-m-d') === $day && date('H:i:s') < $until) {
             if ($tg->enabled() && time() >= $nextPoll) {
@@ -362,6 +388,15 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
             if (!$stop) sleep(2);
         }
     } finally {
+        if (is_resource($feed)) {
+            @touch($feedStop);
+            for ($attempt = 0; $attempt < 15 && proc_get_status($feed)['running']; $attempt++) usleep(100000);
+            $status = proc_get_status($feed);
+            if ($status['running']) proc_terminate($feed);
+            proc_close($feed);
+            @unlink($feedStop);
+            $execLog->info('Experimental SFeed recorder stopped. Review recorded message coverage.');
+        }
         $ts = time();
         if ($engine->position() !== null && date('Y-m-d', $ts) === $day && date('H:i:s', $ts) >= '09:15:00' && date('H:i:s', $ts) < '15:30:00' && ($stop || date('H:i:s', $ts) >= $cfg['eng_squareoff_time'])) {
             $engine->forceExit($stop ? 'operator shutdown' : 'session end', $ts);
@@ -388,7 +423,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         $heartbeat($exitCode ? 'failed; review logs' : 'stopped', checkpointReady: true);
         $opportunities = $execLog->opportunitySummary();
         $ledger = $pnl->readLedger();
-        $performance = 'PAPER trading performance' . "\n" . PnLCalculator::strategySummary($ledger);
+        $performance = 'PAPER trading performance' . "\n" . PnLCalculator::strategySummary($ledger)
+            . "\n" . PnLCalculator::portfolioSummary($ledger, $cfg['total_capital']);
         $operational = 'PAPER operations | ' . ($exitCode ? 'phase failed' : 'phase finished')
             . ' | first evaluation ' . ($firstEvaluation !== null ? date('H:i:s', $firstEvaluation) . ' IST' : 'none')
             . "\n" . $execLog->phaseStatistics() . ($opportunities !== '' ? "\n" . $opportunities : '');

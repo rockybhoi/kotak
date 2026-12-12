@@ -1,9 +1,11 @@
+import gzip
 import io
 import json
 import unittest
+import tempfile
 from types import SimpleNamespace
 
-from sfeed import Recorder, normalize
+from sfeed import Capture, Recorder, normalize
 
 
 class SFeedTests(unittest.TestCase):
@@ -65,3 +67,14 @@ class SFeedTests(unittest.TestCase):
         self.recorder.update(self.future, self.quote(621, oi=52), 621)
         self.assertEqual(len(self.rows()), 2)
         self.assertEqual(self.rows()[-1]["idx"]["SENSEX"]["fq"]["oi_change"], 2)
+
+    def test_compressed_phase_append_keeps_complete_chunks(self):
+        with tempfile.TemporaryFile() as output:
+            first = Capture(output)
+            first.write('{"phase":1}\n')
+            first.publish()
+            second = Capture(output)
+            second.write('{"phase":2}\n')
+            second.publish()
+            output.seek(0)
+            self.assertEqual(gzip.decompress(output.read()).decode().splitlines(), ['{"phase":1}', '{"phase":2}'])

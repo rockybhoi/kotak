@@ -8,10 +8,22 @@ class ResearchReplay
         $baseline = BacktestingEngine::loadDay($path);
         if (!$baseline) throw new RuntimeException('No market snapshots for the research report.');
         $stream = $cfg['data_folder'] . "/research_$day.jsonl";
-        $report = self::runDay($cfg, is_file($stream) ? self::stream($stream) : $baseline);
+        if (!is_file($stream)) $stream .= '.gz';
+        $report = null;
+        $status = 'no stream messages';
+        if (is_file($stream) && filesize($stream) > 0) {
+            try {
+                $report = self::runDay($cfg, self::stream($stream));
+                if ($report['coverage']['stream_rows'] > 0) $status = 'messages recorded';
+            } catch (Throwable $e) {
+                $status = 'stream capture unreadable';
+            }
+        }
+        if ($status !== 'messages recorded') $report = self::runDay($cfg, $baseline);
+        $report['coverage']['websocket'] = $status;
         $scans = BacktestingEngine::withRecordedScans($baseline, $cfg['log_folder'] . "/decisions_$day.jsonl", $day);
-        foreach (['affordable', 'price', 'oi', 'premium', 'combined'] as $profile) {
-            $result = BacktestingEngine::runDay(array_replace($cfg, ['replay_strategy' => $profile]), $scans);
+        foreach (['affordable', 'price', 'oi', 'premium', 'combined', 'allocation'] as $profile) {
+            $result = BacktestingEngine::runDay(self::comparisonConfig($cfg, $profile), $scans);
             $report['existing_replay'][$profile] = ['metrics' => BacktestingEngine::metrics($result['trades']),
                 'unresolved' => $result['unresolved'], 'missing_execution_observations' => $result['missing_quotes'],
                 'rejections' => array_slice($result['skips'], 0, 5, true)];
@@ -19,10 +31,22 @@ class ResearchReplay
         return $report;
     }
 
+    public static function comparisonConfig(array $cfg, string $profile): array
+    {
+        $cfg['replay_strategy'] = $profile;
+        if ($profile === 'allocation') {
+            $cfg['eng_max_trades_session'] = null;
+            $cfg['eng_premium_budget'] = min($cfg['total_capital'] * $cfg['eng_max_exposure_pct'],
+                $cfg['eng_premium_budget'] + $cfg['eng_risk_per_trade']);
+        }
+        return $cfg;
+    }
+
     public static function summary(array $report): string
     {
         $coverage = $report['coverage'];
-        $lines = ['EXPERIMENTAL SIMULATION | ' . $coverage['chain_rows'] . ' chain rows, ' . $coverage['stream_rows'] . ' stream rows'];
+        $lines = ['EXPERIMENTAL SIMULATION | ' . $coverage['chain_rows'] . ' chain rows, ' . $coverage['stream_rows'] . ' stream rows'
+            . (isset($coverage['websocket']) ? ' | ' . $coverage['websocket'] : '')];
         foreach (($report['profiles'] + ($report['existing_replay'] ?? [])) as $name => $profile) {
             $m = $profile['metrics'];
             $top = array_key_first($profile['rejections']);
@@ -50,10 +74,11 @@ class ResearchReplay
 
     public static function stream(string $path): Generator
     {
-        $source = fopen($path, 'rb');
+        $gzip = str_ends_with($path, '.gz');
+        $source = $gzip ? gzopen($path, 'rb') : fopen($path, 'rb');
         if ($source === false) throw new RuntimeException('Research recording is unreadable.');
         try {
-            while (($line = fgets($source)) !== false) {
+            while (($line = $gzip ? gzgets($source) : fgets($source)) !== false) {
                 $row = json_decode($line, true, 512, JSON_THROW_ON_ERROR);
                 if (!is_int($row['ts'] ?? null) || !is_array($row['idx'] ?? null)) {
                     throw new RuntimeException('Invalid research recording row.');
@@ -61,7 +86,8 @@ class ResearchReplay
                 yield $row;
             }
         } finally {
-            fclose($source);
+            if ($gzip) gzclose($source);
+            else fclose($source);
         }
     }
 
@@ -76,10 +102,12 @@ class ResearchReplay
             $policies[$profile] = ResearchSignals::policy($cfg, $profile);
             $portfolios[$profile] = new ResearchPortfolio($policies[$profile]);
         }
-        $combined = array_replace($cfg, ['eng_entry_start' => ResearchSignals::OPEN, 'eng_entry_end' => ResearchSignals::HERO_EXIT]);
+        $combined = array_replace($cfg, ['eng_entry_start' => ResearchSignals::OPEN, 'eng_entry_end' => ResearchSignals::HERO_EXIT,
+            'eng_max_trades_session' => null]);
         $portfolios['combined_new'] = new ResearchPortfolio($combined);
         $pnl = new PnLCalculator($cfg, false);
         $bars = $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = $previousClose = [];
+        $indexOi = $contractOi = [];
         $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
         $dates = [];
         foreach ($lines as $row) {
@@ -90,15 +118,16 @@ class ResearchReplay
             $dates[date('Y-m-d', $ts)] = true;
             if (count($dates) > 1) throw new InvalidArgumentException('Research runDay requires one trading date.');
             $stream = ($row['research_stream'] ?? null) === 'kotak-sfeed';
-            if ($stream) $streamRows++;
+            if ($stream && $row['idx']) $streamRows++;
             if ($stream && !empty($row['research_reset'])) {
                 $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = [];
+                $indexOi = $contractOi = [];
                 foreach ($portfolios as $portfolio) $portfolio->feedReset();
                 continue;
             }
             $changed = [];
             foreach ($row['idx'] as $index => $market) {
-                if (!in_array($index, $cfg['eng_indices'], true)) continue;
+                if (!in_array($index, [...$cfg['eng_indices'], ...$cfg['research_additional_indices']], true)) continue;
                 if (isset($market['pc'])) $previousClose[$index] = $market['pc'];
                 $bar = $market['c'] ?? null;
                 $open = strtotime(date('Y-m-d', $ts) . ' ' . ResearchSignals::OPEN);
@@ -109,7 +138,10 @@ class ResearchReplay
                 }
                 $future = $market['fq'] ?? [];
                 if (QuoteParser::fresh($future, $ts, $cfg['research_quote_age_sec']) &&
-                    $future['quote_ts'] > ($underlying[$index]['quote_ts'] ?? 0)) $underlying[$index] = $future;
+                    $future['quote_ts'] > ($underlying[$index]['quote_ts'] ?? 0)) {
+                    $underlying[$index] = $future;
+                    $indexOi[$index] = OpenInterest::observe($indexOi[$index] ?? [], $future);
+                }
                 if (isset($market['ch'])) $chainRows++;
                 if (!$stream && isset($market['ch'])) $chains[$index] = [];
                 foreach ($market['ch'] ?? [] as $contract) {
@@ -120,6 +152,7 @@ class ResearchReplay
                     $chains[$index][$key] = $contract;
                     if ($q === ($books[$key] ?? null)) { $duplicates++; continue; }
                     $books[$key] = $q;
+                    $contractOi[$key] = OpenInterest::observe($contractOi[$key] ?? [], $q);
                     if (!ResearchPricing::book($q)) continue;
                     if ($stream && $q['quote_ts'] > ($lastStream[$key] ?? 0)) {
                         $gap = $q['quote_ts'] - ($lastStream[$key] ?? 0);
@@ -167,6 +200,15 @@ class ResearchReplay
                         $setup = ResearchSignals::setup($profile, array_values($bars[$index] ?? []),
                             array_values($series), $dir, $ts, $previousClose[$index] ?? null);
                         if ($setup === null) continue;
+                        if ($profile === 'oi_momentum') {
+                            $flow = OpenInterest::trend($indexOi[$index] ?? [], $ts, $cfg['research_quote_age_sec']);
+                            $optionFlow = OpenInterest::trend($contractOi[$key] ?? [], $ts, $cfg['research_quote_age_sec']);
+                            if ($flow['status'] !== 'changed' || $flow['price_change'] * $dir <= 0 ||
+                                $optionFlow['status'] !== 'changed' || $optionFlow['price_change'] <= 0) {
+                                $portfolios[$profile]->reject('fresh futures and option OI not aligned');
+                                continue;
+                            }
+                        }
                         $future = $underlying[$index]['ltp'];
                         if (($future - $setup['invalidation']) * $dir <= 0) continue;
                         $q = $contract['q'];

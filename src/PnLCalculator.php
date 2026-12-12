@@ -81,6 +81,7 @@ class PnLCalculator
             $d['trades'][] = [
                 'trade_id' => $t['trade_id'] ?? null, 'ts' => $t['ts'] ?? time(),
                 'time' => date('H:i:s', $t['ts'] ?? time()), 'bot' => $t['bot'] ?? 'ENGINE', 'symbol' => $t['symbol'],
+                'index' => $t['index'] ?? null,
                 'segment' => $t['segment'] ?? 'nse_fo', 'qty' => $t['qty'], 'entry' => $t['entry'], 'exit' => $t['exit'],
                 'gross' => $gross, 'charges' => $ch, 'net' => $net, 'source' => $t['source'] ?? 'estimated', 'reason' => $t['reason'] ?? '',
             ];
@@ -124,6 +125,25 @@ class PnLCalculator
                 $bot, $group['trades'], $group['gross'], $group['charges'], $group['net']);
         }
         return implode("\n", $lines);
+    }
+
+    public static function portfolioSummary(array $ledger, float $capital): string
+    {
+        $trades = $ledger['trades'];
+        $stats = BacktestingEngine::metrics(array_map(fn($trade) => $trade + ['entry_ts' => 0, 'exit_ts' => 0], $trades));
+        $byIndex = [];
+        $peak = $wins = 0;
+        foreach ($trades as $trade) {
+            $wins += $trade['net'] > 0 ? 1 : 0;
+            $peak = max($peak, ($trade['entry'] ?? 0) * ($trade['qty'] ?? 0));
+            $index = $trade['index'] ?? 'unlabelled';
+            $byIndex[$index] = ($byIndex[$index] ?? 0) + $trade['net'];
+        }
+        $groups = [];
+        foreach ($byIndex as $index => $net) $groups[] = sprintf('%s %.2f', $index, $net);
+        return sprintf('Paper portfolio INR %.2f to %.2f | %d wins, %d non-wins | DD %.2f | peak premium %.2f',
+            $capital, $capital + $ledger['net_pnl'], $wins, count($trades) - $wins, $stats['max_drawdown'] ?? 0, $peak)
+            . ($groups ? "\nIndex net INR " . implode(' | ', $groups) : '');
     }
 
     public static function tradeId(array $position): string

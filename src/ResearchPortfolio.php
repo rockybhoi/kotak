@@ -10,6 +10,8 @@ class ResearchPortfolio
     private array $rejects = [];
     private int $missing = 0;
     private int $signals = 0;
+    private array $offered = [];
+    private float $peakCommitted = 0.0;
 
     public function __construct(private array $cfg)
     {
@@ -31,12 +33,50 @@ class ResearchPortfolio
     public function offer(array $candidate, int $ts): void
     {
         $this->signals++;
+        $this->offered[] = ['ts' => $ts, 'index' => $candidate['index'], 'symbol' => $candidate['symbol'],
+            'profile' => $candidate['profile'], 'rank' => $candidate['score'] ?? null];
         [$allowed, $reason] = $this->entryAllowed($candidate, $ts);
         if (!$allowed || $this->pending !== null) {
             $this->reject($allowed ? 'pending entry' : $reason);
             return;
         }
+        $risk = $this->size($candidate, $candidate['limit'], $ts);
+        if (!$risk['qty']) {
+            $this->reject(implode(', ', $risk['reject']));
+            return;
+        }
+        $qty = $risk['qty'];
+        $reserve = $candidate['limit'] * $qty + $this->feesReserved($candidate, $candidate['limit'], $qty, $ts);
+        if ($reserve > $this->cash($ts)) {
+            $this->reject('insufficient cash to reserve premium and fees');
+            return;
+        }
+        $this->peakCommitted = max($this->peakCommitted, $reserve);
+        $candidate['reserved_cash'] = $reserve;
+        $candidate['reserved_qty'] = $qty;
         $this->pending = $candidate + ['signal_ts' => $ts];
+    }
+
+    private function cash(int $ts): float
+    {
+        return max(0.0, $this->cfg['total_capital'] + min(0.0, $this->pnl->dayNet($ts)));
+    }
+
+    private function feesReserved(array $c, float $entry, int $qty, int $ts): float
+    {
+        return $this->pnl->charges($entry * $qty, ($entry + max(0, $c['gain'])) * $qty, $c['exchange'], 'opt', $ts);
+    }
+
+    private function size(array $c, float $entry, int $ts): array
+    {
+        $cfg = $c['policy'];
+        $tick = $c['tick'];
+        $distance = PositionSizingEngine::stopDistance($cfg, $entry, $c['delta'], $c['atr_u']);
+        $stop = max($tick, floor(($entry - $distance) / $tick + 1e-9) * $tick);
+        $stopFill = $c['profile'] === 'hero_zero' ? 0.0 : max($tick,
+            floor($stop * (1 - $cfg['eng_paper_slippage_pct'] / 100) / $tick + 1e-9) * $tick);
+        return PositionSizingEngine::size($cfg, $entry, $entry - $stopFill, $c['lot'], $this->cash($ts), 0,
+            $this->pnl, $c['exchange'], $stopFill, $ts) + ['stop' => $stop];
     }
 
     private function entryAllowed(array $candidate, int $ts): array
@@ -87,13 +127,11 @@ class ResearchPortfolio
         $slippage = $cfg['eng_paper_slippage_pct'] / 100;
         $entry = ceil(($q['ask'] * (1 + $slippage)) / $tick - 1e-9) * $tick;
         if ($entry > $c['limit'] || QuoteParser::spreadPct($q) > $cfg['eng_max_spread_pct']) return;
-        $distance = PositionSizingEngine::stopDistance($cfg, $entry, $c['delta'], $c['atr_u']);
-        $stop = max($tick, floor(($entry - $distance) / $tick + 1e-9) * $tick);
+        $cfg['eng_max_lots'] = min($cfg['eng_max_lots'], intdiv($c['reserved_qty'], $c['lot']));
+        $c['policy'] = $cfg;
+        $size = $this->size($c, $entry, $ts);
+        $stop = $size['stop'];
         $fullPremium = $c['profile'] === 'hero_zero';
-        $stopFill = $fullPremium ? 0.0 : max($tick, floor($stop * (1 - $slippage) / $tick + 1e-9) * $tick);
-        $capital = max(0, $cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
-        $size = PositionSizingEngine::size($cfg, $entry, $entry - $stopFill, $c['lot'], $capital, 0,
-            $this->pnl, $c['exchange'], $stopFill, $ts);
         if ($size['qty'] <= 0) {
             $this->pending = null;
             $this->reject(implode(', ', $size['reject']));
@@ -143,7 +181,8 @@ class ResearchPortfolio
             $trade = array_intersect_key($p, array_flip(['profile', 'symbol', 'index', 'expiry', 'entry',
                 'entry_ts', 'signal_ts', 'qty', 'exchange', 'risk_rs'])) +
                 ['exit' => $price, 'exit_ts' => $ts, 'ts' => $ts, 'reason' => $this->exitReason];
-            $trade += $this->pnl->record($trade);
+        $trade += $this->pnl->record($trade);
+        $trade['available_capital'] = $this->cash($ts);
             $this->trades[] = $trade;
             $this->risk->onExit($trade['net'], $ts);
             $this->exitReason = null;
@@ -161,8 +200,12 @@ class ResearchPortfolio
         if ($this->pending !== null) $rejected['unfilled at end of recording'] = 1;
         arsort($rejected);
         $position = $this->risk->st['position'];
+        $reserved = $this->pending['reserved_cash'] ?? $position['reserved_cash'] ?? 0.0;
+        $ts = $this->trades ? end($this->trades)['ts'] : ($position['entry_ts'] ?? $this->pending['signal_ts'] ?? time());
         return ['capital' => $this->cfg['total_capital'], 'signals' => $this->signals,
-            'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades,
+            'reserved_cash' => round($reserved, 2), 'available_capital' => round(max(0.0, $this->cash($ts) - $reserved), 2),
+            'peak_committed' => round($this->peakCommitted, 2),
+            'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades, 'offers' => $this->offered,
             'missing_execution_observations' => $this->missing,
             'unresolved' => $position === null ? null : array_intersect_key($position,
                 array_flip(['profile', 'symbol', 'entry', 'entry_ts', 'qty', 'risk_rs'])),

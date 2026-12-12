@@ -85,18 +85,19 @@ class TradeMonitor
     private function finish(array $pos, float $exitPx, string $reason, int $ts, bool $estimated): array
     {
         $res = $this->pnl->record([
-            'trade_id' => PnLCalculator::tradeId($pos), 'bot' => 'ENGINE', 'symbol' => $pos['symbol'], 'segment' => $pos['segment'], 'qty' => $pos['qty'], 'entry' => $pos['entry'],
+            'trade_id' => PnLCalculator::tradeId($pos), 'bot' => 'ENGINE', 'index' => $pos['index'], 'symbol' => $pos['symbol'], 'segment' => $pos['segment'], 'qty' => $pos['qty'], 'entry' => $pos['entry'],
             'exit' => $exitPx, 'exchange' => $pos['exchange'], 'reason' => $reason, 'ts' => $ts, 'source' => !$this->isLive() ? 'paper-fill' : ($estimated ? 'estimated' : 'broker-fill'),
         ]);
         $this->risk->onExit($res['net'], $ts);
         $trade = $pos + ['exit' => $exitPx, 'exit_ts' => $ts, 'reason' => $reason] + $res;
+        $available = max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
         $this->log->decision('exit', [
             'WHY_EXIT' => $reason, 'symbol' => $pos['symbol'], 'index' => $pos['index'], 'regime' => $pos['regime'], 'confidence' => $pos['confidence'],
             'entry' => $pos['entry'], 'exit' => $exitPx, 'qty' => $pos['qty'], 'gross' => $res['gross'], 'charges' => $res['charges'], 'net' => $res['net'],
             'pnl_source' => !$this->isLive() ? 'paper-fill' : ($estimated ? 'estimated' : 'broker-fill'), 'hold_min' => round(($ts - $pos['entry_ts']) / 60, 1),
         ], $ts);
         $icon = $res['net'] >= 0 ? '✅' : '🔻';
-        $this->log->notify("{$icon} <b>EXIT</b> {$pos['symbol']}\nReason: " . Telegram::esc($reason) . "\n{$pos['entry']} → {$exitPx} x{$pos['qty']}\nGross ₹{$res['gross']} | Charges ₹{$res['charges']} | <b>Net ₹{$res['net']}</b>\nDay net (all bots): ₹" . $this->pnl->dayNet($ts), false);
+        $this->log->notify("{$icon} <b>EXIT</b> {$pos['index']} {$pos['symbol']}\nReason: " . Telegram::esc($reason) . "\n{$pos['entry']} → {$exitPx} x{$pos['qty']}\nGross ₹{$res['gross']} | Charges ₹{$res['charges']} | <b>Net ₹{$res['net']}</b>\nAvailable capital INR {$available}", false);
         return $trade;
     }
 }

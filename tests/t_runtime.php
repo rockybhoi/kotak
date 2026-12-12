@@ -19,7 +19,7 @@ class RuntimeFakeApi extends KotakNeoAPI
     {
         return [
             [200, '{"data":{"token":"dummy-view","sid":"dummy-sid"}}', 0],
-            [200, '{"data":{"token":"dummy-trade","sid":"dummy-trade-sid","baseUrl":"https://cis.kotaksecurities.com"}}', 0],
+            [200, '{"data":{"token":"dummy-trade","sid":"dummy-trade-sid","baseUrl":"https://cis.kotaksecurities.com","feedUrl":"wss://sfeed.kotaksecurities.com/apifeed"}}', 0],
         ];
     }
 
@@ -81,6 +81,14 @@ $api = new RuntimeFakeApi(array_replace($cfg, ['session_max_age' => 0]));
 $api->responses = RuntimeFakeApi::loginResponses();
 $api->login();
 checkRuntime('mock TOTP then MPIN establish the trade session', $api->methods === ['POST', 'POST'] && $api->tradingToken === 'dummy-trade');
+$pipe = fopen('php://memory', 'w+');
+$api->writeResearchFeedSession($pipe);
+rewind($pipe);
+$feed = json_decode(stream_get_contents($pipe), true, 512, JSON_THROW_ON_ERROR);
+fclose($pipe);
+checkRuntime('SFeed uses the validated session and a private pipe',
+    $feed['url'] === 'wss://sfeed.kotaksecurities.com/apifeed' &&
+    $feed['auth'] === 'dummy-trade-sid' && !isset($feed['token']));
 $api->responses = RuntimeFakeApi::loginResponses();
 $api->refreshSessionIfNeeded();
 checkRuntime('expired local session reauthenticates', count($api->methods) === 4);

@@ -25,6 +25,7 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
     private $niftyProxySegment = 'nse_cm';
     private $activeIndexToken  = null;
     private int $authenticatedAt = 0;
+    private ?string $feedUrl = null;
     private float $nextRequestAt = 0;
 
     public function __construct($config)
@@ -119,9 +120,20 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         $this->tradingToken = $res2['data']['token'];
         $this->tradingSid   = $res2['data']['sid'];
         $this->baseUrl      = rtrim($res2['data']['baseUrl'], '/');
+        $feedUrl = $res2['data']['feedUrl'] ?? null;
+        $this->feedUrl = is_string($feedUrl) && str_starts_with($feedUrl, 'wss://') &&
+            $this->validBrokerUrl('https://' . substr($feedUrl, 6)) ? $feedUrl : null;
         $this->authenticatedAt = time();
 
         return true;
+    }
+
+    public function writeResearchFeedSession($pipe): void
+    {
+        if (!$this->feedUrl || !$this->tradingSid) throw new RuntimeException('No validated Kotak SFeed session.');
+        $data = json_encode(['url' => $this->feedUrl, 'user' => $this->config['ucc'], 'auth' => $this->tradingSid],
+            JSON_THROW_ON_ERROR) . "\n";
+        if (@fwrite($pipe, $data) !== strlen($data)) throw new RuntimeException('Could not initialize SFeed recorder.');
     }
 
     public function relogin()

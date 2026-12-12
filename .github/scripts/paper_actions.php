@@ -59,6 +59,7 @@ function paperActionsFiles(string $day): array
         "data/snapshots/{$day}.jsonl",
         "logs/daily_ledger_{$day}.json", "logs/engine_{$day}.log", "logs/console_{$day}.log", "logs/decisions_{$day}.jsonl",
         "logs/research_{$day}.json",
+        "data/research_{$day}.jsonl.gz",
     ];
 }
 
@@ -76,7 +77,12 @@ function paperActionsPack(string $path, string $identity, string $day, int $exit
     foreach (paperActionsFiles($day) as $file) {
         $source = "$root/$file";
         if (!is_file($source)) continue;
-        $size += filesize($source);
+        $bytes = filesize($source);
+        if ($file === "data/research_{$day}.jsonl.gz" && $size + $bytes > 64 * 1024 * 1024) {
+            fwrite(STDERR, "Optional SFeed capture omitted to preserve the checkpoint size limit.\n");
+            continue;
+        }
+        $size += $bytes;
         if ($size > 64 * 1024 * 1024 || is_link($source)) throw new RuntimeException('Checkpoint file set is too large or contains a symbolic link.');
         $content = file_get_contents($source);
         if ($content === false) throw new RuntimeException('Could not read a checkpoint file.');

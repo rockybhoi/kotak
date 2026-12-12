@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import gzip
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -16,6 +17,34 @@ SOURCE = "kotak-sfeed"
 MAX_TOKENS = 200
 REFRESH_SECONDS = 15
 MAX_QUOTE_AGE = 15
+
+
+class Capture:
+    """Publish complete gzip members so the earlier capture survives a stopped runner."""
+
+    def __init__(self, output):
+        self.output = output
+        self.pending = bytearray()
+        self.written = os.fstat(output.fileno()).st_size
+
+    def write(self, line):
+        self.pending.extend(line.encode("utf-8"))
+        if len(self.pending) >= 65536:
+            self.publish()
+
+    def flush(self):
+        pass
+
+    def publish(self):
+        if not self.pending:
+            return
+        chunk = gzip.compress(self.pending, compresslevel=3, mtime=0)
+        if self.written + len(chunk) > 12 * 1024 * 1024:
+            raise RuntimeError("Capture limit reached")
+        self.output.write(chunk)
+        self.output.flush()
+        self.written += len(chunk)
+        self.pending.clear()
 
 
 def number(value):
@@ -137,20 +166,26 @@ async def record(args):
     from neo_api_client.websocket.feed import SFeedScrip, SFeedWebSocket, WsToken
     from neo_api_client.websocket.feed.exceptions import NotConnectedError
 
-    url = os.environ.get("KOTAK_SFEED_URL", "wss://sfeed.kotaksecurities.com/apifeed")
+    session = json.loads(sys.stdin.readline(8192)) if args.session_stdin else {}
+    url = session.get("url") or os.environ.get("KOTAK_SFEED_URL", "wss://sfeed.kotaksecurities.com/apifeed")
     endpoint = urlparse(url)
-    if endpoint.scheme != "wss" or not (endpoint.hostname or "").endswith(".kotaksecurities.com") or endpoint.username:
+    if (endpoint.scheme != "wss" or not (endpoint.hostname or "").endswith(".kotaksecurities.com")
+            or endpoint.username is not None or endpoint.password is not None or endpoint.port not in (None, 443)
+            or endpoint.query or endpoint.fragment):
         raise ValueError("Unexpected SFeed host")
-    user, auth = os.environ["KOTAK_SFEED_USER"], os.environ["KOTAK_SFEED_AUTH"]
+    user = session.get("user") or os.environ["KOTAK_SFEED_USER"]
+    auth = session.get("auth") or os.environ["KOTAK_SFEED_AUTH"]
     plan = json.loads(args.plan.read_text(encoding="utf-8"))
     today = datetime.now(IST).date().isoformat()
     if plan["day"] != today:
         raise ValueError("Instrument plan must match the current trading date")
-    end = datetime.fromisoformat(today + "T15:30:00").replace(tzinfo=IST).timestamp()
+    end = datetime.fromisoformat(today + "T" + args.until).replace(tzinfo=IST).timestamp()
     if time.time() >= end:
         raise ValueError("Research recording session has ended")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("x", encoding="utf-8") as output:
+    compressed = args.session_stdin
+    with (args.output.open("ab") if compressed else args.output.open("x", encoding="utf-8")) as handle:
+        output = Capture(handle) if compressed else handle
         recorder = Recorder(plan["indices"], output, args.strikes_each_side)
         ws = SFeedWebSocket(url=url, user=user, auth=auth)
 
@@ -193,7 +228,12 @@ async def record(args):
                         if quote is not None:
                             recorder.update(key, quote, now)
 
-            tasks = {asyncio.create_task(update_subscriptions()), asyncio.create_task(receive())}
+            async def wait_for_stop():
+                while not (args.stop_file and args.stop_file.exists()):
+                    await asyncio.sleep(1)
+
+            tasks = {asyncio.create_task(update_subscriptions()), asyncio.create_task(receive()),
+                     asyncio.create_task(wait_for_stop())}
             try:
                 done, _ = await asyncio.wait(tasks, timeout=max(0, end - time.time()),
                                              return_when=asyncio.FIRST_COMPLETED)
@@ -203,6 +243,8 @@ async def record(args):
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                if compressed:
+                    output.publish()
 
 
 if __name__ == "__main__":
@@ -211,6 +253,9 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--pins", type=Path, help="Optional JSON array of [segment, token] pairs to retain")
     parser.add_argument("--strikes-each-side", type=int, choices=range(2, 11), default=5)
+    parser.add_argument("--session-stdin", action="store_true", help="Read session from a private pipe and append gzip")
+    parser.add_argument("--stop-file", type=Path)
+    parser.add_argument("--until", default="15:30:00")
     try:
         asyncio.run(record(parser.parse_args()))
     except Exception as error:

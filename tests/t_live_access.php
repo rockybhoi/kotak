@@ -23,6 +23,9 @@ fputcsv($fh, ['7000', 'SENSEXFUT', 'SENSEX', 'IF', 'XX', '-1', $expTs, '20', '5'
 fputcsv($fh, ['7001', 'SENSEXCE', 'SENSEX', 'IO', 'CE', '8.1e+06', $expTs, '20', '5', 'bse_fo']);
 fputcsv($fh, ['7002', 'EXPIRED', 'SENSEX', 'IO', 'PE', '8.1e+06', strtotime('yesterday 23:59:59'), '20', '5', 'bse_fo']);
 fputcsv($fh, ['7003', 'WRONGSEGMENT', 'SENSEX', 'IO', 'PE', '8.1e+06', $expTs, '20', '5', 'nse_fo']);
+fputcsv($fh, ['7100', 'BANKEXFUT', 'BANKEX', 'IF', 'XX', '-1', $expTs, '30', '5', 'bse_fo']);
+fputcsv($fh, ['7101', 'BANKEXCE', 'BANKEX', 'IO', 'CE', '6.1e+06', $expTs, '30', '5', 'bse_fo']);
+fputcsv($fh, ['7102', 'BANKEXPE', 'BANKEX', 'IO', 'PE', '6.1e+06', $expTs, '30', '5', 'bse_fo']);
 fclose($fh);
 
 class FakeApi2 implements MarketDataBroker {
@@ -64,6 +67,12 @@ file_put_contents($cacheFile, json_encode($cache));
 $master2->load(['SENSEX'], $log);
 check('cache never recovers an expired option', $master2->indices() === []);
 $api->masterUnavailable = false;
+$bankex = new InstrumentMasterService($api, $cfg);
+$bankex->load(['BANKEX'], $log);
+check('BANKEX resolves both option sides and exchange lot through the BSE master',
+    $bankex->segmentOf('BANKEX') === 'bse_fo' && $bankex->nearestFuture('BANKEX')['token'] === '7100'
+    && array_column($bankex->options('BANKEX'), 'type') === ['CE', 'PE']
+    && $bankex->options('BANKEX')[0]['lot'] === 30);
 
 $md = new MarketDataService($cfg);
 foreach (['NIFTY', 'BANKNIFTY'] as $n) $md->register($n, 'nse_fo');
