@@ -11,7 +11,7 @@ test('dispatches the fixed workflow and defaults to offline preflight', async (t
     const [url, options] = fetch.mock.calls[0].arguments;
     assert.equal(url, 'https://api.github.com/repos/RockyBhoi/kotak/actions/workflows/main.yml/dispatches');
     assert.equal(options.method, 'POST');
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     assert.equal(options.headers.Authorization, 'Bearer fixture-token');
     assert.deepEqual(JSON.parse(options.body), {
         ref: 'main',
@@ -36,4 +36,13 @@ test('rejects missing credentials, unsupported modes and overdue events before c
 test('reports GitHub errors without including the response body', async (t) => {
     t.mock.method(globalThis, 'fetch', async () => new Response('private response', { status: 403 }));
     await assert.rejects(worker.scheduled(now(), env), { message: 'GitHub dispatch failed (HTTP 403)' });
+});
+
+test('rejects redirects without making a second request with the token', async (t) => {
+    const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+        status: 302,
+        headers: { Location: 'https://example.invalid/' },
+    }));
+    await assert.rejects(worker.scheduled(now(), env), { message: 'GitHub dispatch failed (HTTP 302)' });
+    assert.equal(fetch.mock.callCount(), 1);
 });
