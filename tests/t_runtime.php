@@ -107,6 +107,20 @@ $warmup->register('NIFTY', 'nse_fo');
 $warmup->seedWarmup('NIFTY', $bars);
 checkRuntime('historical warm-up generates no tradeable quote or live close flag', count($warmup->candles('NIFTY')) === 1
     && $warmup->ltp('NIFTY') === null && $warmup->idx['NIFTY']['quote_ts'] === null && !$warmup->anyNewClose());
+$monday = strtotime('2026-12-14 08:50:00');
+$friday = '2026-12-11';
+$fridayClose = strtotime("$friday 15:30:00");
+$rows = [];
+for ($i = 30; $i >= 0; $i--) {
+    $rows[] = [date(DATE_ATOM, $fridayClose - $i * 60), 100, 105, 99, 104, 9];
+}
+$rows[] = ['2026-12-14T09:15:00+05:30', 100, 106, 99, 104, 9];
+$api->responses = [[200, json_encode(['status' => 'SUCCESS', 'data' => ['candles' => $rows]]), 0]];
+$prior = $api->historicalMinuteCandles('nse_fo', '22', $monday, $friday);
+checkRuntime('pre-open history accepts only the complete prior trading-session tail across a weekend',
+    MarketDataService::previousSession($cfg, $monday) === $friday && count($prior) === 30 &&
+    MarketDataService::priorSessionTail($cfg, $prior, $monday) === $prior &&
+    MarketDataService::priorSessionTail($cfg, array_slice($prior, 1), $monday) === []);
 $api->responses = [[429, '{}', 0, '12'], [200, '{"status":"SUCCESS","data":{"candles":[]}}', 0]];
 try {
     $api->historicalMinuteCandles('nse_fo', '22', $asOf);

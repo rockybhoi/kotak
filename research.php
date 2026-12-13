@@ -22,7 +22,12 @@ if (isset($opt['stream'])) {
             'available_capital' => $portfolios['combined_new']->availableCapital($ts)],
             JSON_THROW_ON_ERROR));
     };
-    $result = ResearchReplay::runDay($cfg, ResearchReplay::stream($opt['stream']), $progress);
+    $stream = ResearchReplay::stream($opt['stream']);
+    if ($path !== null && time() < strtotime('today ' . ResearchSignals::OPEN) + 900) {
+        $snapshots = $cfg['data_folder'] . '/snapshots/' . date('Y-m-d') . '.jsonl';
+        if (is_file($snapshots)) $stream = ResearchReplay::withPriorWarmup($stream, BacktestingEngine::loadDay($snapshots));
+    }
+    $result = ResearchReplay::runDay($cfg, $stream, $progress);
     if ($path !== null) atomicWrite($path . '.final', json_encode($result, JSON_THROW_ON_ERROR));
     else echo json_encode($result, JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR) . PHP_EOL;
     exit;

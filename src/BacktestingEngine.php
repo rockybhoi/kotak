@@ -66,6 +66,12 @@ class BacktestingEngine
             }
             if (isset($line['warmup'])) {
                 $name = $line['warmup']['index'] ?? '';
+                if (!empty($line['warmup']['prior_session'])) {
+                    if ($md->has($name) && is_array($line['warmup']['candles'] ?? null)) {
+                        $md->idx[$name]['prior_candles'] = MarketDataService::priorSessionTail($cfg, $line['warmup']['candles'], $ts);
+                    }
+                    continue;
+                }
                 if ($md->has($name) && !$md->candles($name) && is_array($line['warmup']['candles'] ?? null)) {
                     $candles = array_filter($line['warmup']['candles'], fn($c) => is_int($c['t'] ?? null) && $c['t'] + 60 <= $ts);
                     $md->seedWarmup($name, $candles);

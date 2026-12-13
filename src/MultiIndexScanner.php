@@ -13,12 +13,24 @@ class MultiIndexScanner
                     'score' => 0.0, 'eligible' => false, 'reasons' => [$s['quote_ts'] === null ? 'futures quote unavailable' : 'futures quote stale or future-dated']];
                 continue;
             }
+            $session = $md->candles($name);
+            $candles = $session;
+            $last = $session[array_key_last($session)]['t'] ?? null;
+            if (count($session) >= 5 && count($session) < $cfg['eng_min_candles']
+                && ($s['prior_candles'] ?? []) && $last - $session[count($session) - 5]['t'] === 240
+                && $session[0]['t'] >= ($open = strtotime(date('Y-m-d', $last) . ' 09:15:00'))
+                && $last < $open + $cfg['eng_min_candles'] * 60) {
+                $candles = MomentumEngine::withWarmup($s['prior_candles'], $session);
+            }
             $orb = $md->orb($name);
-            $m = MomentumEngine::compute($cfg, $md->candles($name), $md->vwap($name), [
+            $ready = $ts === null || ($last !== null && $last + 60 <= $ts && $ts - ($last + 60) < 60
+                && date('Y-m-d', $last) === date('Y-m-d', $ts));
+            $m = $ready ? MomentumEngine::compute($cfg, $candles, $md->vwap($name), [
                 'orb_high' => $orb['high'] ?? null, 'orb_low' => $orb['low'] ?? null, 'pdh' => $s['pdh'], 'pdl' => $s['pdl'],
-            ]);
+            ], $session) : null;
             if ($m === null) {
-                $rows[] = ['index' => $name, 'warming_up' => true, 'candles' => count($md->candles($name)), 'score' => 0.0, 'eligible' => false, 'reasons' => ['warm-up (indicators ke liye candles kam)']];
+                $reason = !$ready && $last !== null ? 'latest completed session candle stale or future-dated' : 'warm-up (indicators ke liye candles kam)';
+                $rows[] = ['index' => $name, 'warming_up' => true, 'candles' => count($session), 'score' => 0.0, 'eligible' => false, 'reasons' => [$reason]];
                 continue;
             }
             $regime = MarketRegimeDetector::classify($cfg, $m);

@@ -13,7 +13,7 @@ class ResearchReplay
         $status = 'no stream messages';
         if (is_file($stream) && filesize($stream) > 0) {
             try {
-                $report = self::runDay($cfg, self::stream($stream));
+                $report = self::runDay($cfg, self::withPriorWarmup(self::stream($stream), $baseline));
                 if ($report['coverage']['stream_rows'] > 0) $status = 'messages recorded';
             } catch (Throwable $e) {
                 $status = 'stream capture unreadable';
@@ -50,6 +50,11 @@ class ResearchReplay
         $coverage = $report['coverage'];
         $lines = ['EXPERIMENTAL SIMULATION | ' . $coverage['chain_rows'] . ' chain rows, ' . $coverage['stream_rows'] . ' stream rows'
             . (isset($coverage['websocket']) ? ' | ' . $coverage['websocket'] . ' | forward ' . $coverage['forward_rows'] : '')];
+        if (isset($coverage['stream_futures_by_index'])) {
+            $counts = $coverage['stream_futures_by_index'];
+            $lines[] = 'Fresh WebSocket futures observations: ' . implode(', ', array_map(
+                fn($index) => $index . ' ' . $counts[$index], array_keys($counts)));
+        }
         foreach (($report['profiles'] + ($report['existing_replay'] ?? [])) as $name => $profile) {
             $m = $profile['metrics'];
             $top = array_key_first($profile['rejections']);
@@ -94,6 +99,16 @@ class ResearchReplay
         }
     }
 
+    public static function withPriorWarmup(iterable $stream, array $snapshots): Generator
+    {
+        $warmups = array_values(array_filter($snapshots, fn($row) => !empty($row['warmup']['prior_session'])));
+        $next = 0;
+        foreach ($stream as $row) {
+            while (isset($warmups[$next]) && $warmups[$next]['ts'] <= $row['ts']) yield $warmups[$next++];
+            yield $row;
+        }
+    }
+
     public static function runDay(array $cfg, iterable $lines, ?callable $progress = null): array
     {
         $cfg['research_quote_age_sec'] ??= min(15, $cfg['quote_max_age_sec']);
@@ -110,7 +125,8 @@ class ResearchReplay
         $portfolios['combined_new'] = new ResearchPortfolio($combined);
         $pnl = new PnLCalculator($cfg, false);
         $bars = $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = $previousClose = [];
-        $indexOi = $contractOi = [];
+        $indexOi = $contractOi = $prior = [];
+        $streamFutures = array_fill_keys([...$cfg['eng_indices'], ...$cfg['research_additional_indices']], 0);
         $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
         $dates = [];
         $paused = false;
@@ -122,6 +138,11 @@ class ResearchReplay
             $rows++;
             $dates[date('Y-m-d', $ts)] = true;
             if (count($dates) > 1) throw new InvalidArgumentException('Research runDay requires one trading date.');
+            if (!empty($row['warmup']['prior_session'])) {
+                $warmup = $row['warmup'];
+                $prior[$warmup['index']] = MarketDataService::priorSessionTail($cfg, $warmup['candles'] ?? [], $ts);
+                continue;
+            }
             $stream = ($row['research_stream'] ?? null) === 'kotak-sfeed';
             if ($stream && $row['idx']) $streamRows++;
             if ($stream && array_key_exists('research_paused', $row)) {
@@ -141,11 +162,11 @@ class ResearchReplay
                 continue;
             }
             $changed = [];
+            $open = strtotime(date('Y-m-d', $ts) . ' ' . ResearchSignals::OPEN);
             foreach ($row['idx'] as $index => $market) {
                 if (!in_array($index, [...$cfg['eng_indices'], ...$cfg['research_additional_indices']], true)) continue;
                 if (isset($market['pc'])) $previousClose[$index] = $market['pc'];
                 $bar = $market['c'] ?? null;
-                $open = strtotime(date('Y-m-d', $ts) . ' ' . ResearchSignals::OPEN);
                 if ($bar !== null && $bar['t'] >= $open && $bar['t'] + 60 <= $ts &&
                     (!isset($bars[$index]) || $bar['t'] > array_key_last($bars[$index]))) {
                     $bars[$index][$bar['t']] = $bar + ['v' => null];
@@ -156,6 +177,7 @@ class ResearchReplay
                     $future['quote_ts'] > ($underlying[$index]['quote_ts'] ?? 0)) {
                     $underlying[$index] = $future;
                     $indexOi[$index] = OpenInterest::observe($indexOi[$index] ?? [], $future);
+                    if ($stream && $future['quote_ts'] >= $open) $streamFutures[$index]++;
                 }
                 if (isset($market['ch'])) $chainRows++;
                 if (!$stream && isset($market['ch'])) $chains[$index] = [];
@@ -202,7 +224,7 @@ class ResearchReplay
                 $chain = array_filter($chains[$index] ?? [],
                     fn($contract) => QuoteParser::fresh($contract['q'], $ts, $cfg['research_quote_age_sec']));
                 foreach ($chain as $key => $contract) {
-                    $series = array_filter($premiums[$key] ?? [], fn($sample) => $ts - $sample['ts'] <= 240);
+                    $series = array_filter($premiums[$key] ?? [], fn($sample) => $sample['ts'] >= $open && $ts - $sample['ts'] <= 240);
                     $price = null;
                     foreach ($policies as $profile => $policy) {
                         $clock = date('H:i:s', $ts);
@@ -218,7 +240,8 @@ class ResearchReplay
                         }
                         $dir = $contract['t'] === 'CE' ? 1 : -1;
                         $setup = ResearchSignals::setup($profile, array_values($bars[$index] ?? []),
-                            array_values($series), $dir, $ts, $previousClose[$index] ?? null);
+                            array_values($series), $dir, $ts, $previousClose[$index] ?? null,
+                            $ts < $open + 900 ? ($prior[$index] ?? []) : []);
                         if ($setup === null) continue;
                         if ($profile === 'oi_momentum') {
                             $flow = OpenInterest::trend($indexOi[$index] ?? [], $ts, $cfg['research_quote_age_sec']);
@@ -276,7 +299,7 @@ class ResearchReplay
             }
         }
         return ['coverage' => ['rows' => $rows, 'chain_rows' => $chainRows,
-            'stream_rows' => $streamRows, 'repeated_quotes' => $duplicates],
+            'stream_rows' => $streamRows, 'stream_futures_by_index' => $streamFutures, 'repeated_quotes' => $duplicates],
             'profiles' => array_map(fn($portfolio) => $portfolio->report(), $portfolios)];
     }
 }

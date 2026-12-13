@@ -87,6 +87,50 @@ check('paper entries submit buy limits and protective SL limits', count(array_fi
 check('no position left in persisted state', json_decode(file_get_contents("{$cfg['data_folder']}/engine_state.json"), true)['position'] === null);
 if ($fallback !== null) {
     [$signalTs, $series, $chain] = $fallback;
+    $open = strtotime("$day 09:15:00");
+    $priorClose = strtotime(date('Y-m-d', strtotime('last weekday', $open)) . ' 15:30:00');
+    $signalBars = array_slice($series['candles'], -30);
+    foreach ([5, 15, 30] as $minutes) {
+        $at = $open + $minutes * 60;
+        $earlyMd = new MarketDataService($cfg);
+        $earlyMd->idx['NIFTY'] = $series;
+        $earlyMd->idx['NIFTY']['candles'] = [];
+        $earlyMd->idx['NIFTY']['prior_candles'] = [];
+        if ($minutes < 30) {
+            for ($i = 30; $i > 0; $i--) {
+                $bar = $signalBars[max(0, 30 - $minutes - $i)];
+                $bar['t'] = $priorClose - $i * 60;
+                $earlyMd->idx['NIFTY']['prior_candles'][] = $bar;
+            }
+        }
+        foreach (array_slice($signalBars, -$minutes) as $i => $bar) {
+            $bar['t'] = $open + $i * 60;
+            $earlyMd->idx['NIFTY']['candles'][] = $bar;
+        }
+        $earlyMd->idx['NIFTY']['quote_ts'] = $earlyMd->idx['NIFTY']['last_close_ts'] = $at;
+        $direction = str_ends_with($engine->trades[0]['symbol'], 'PE') ? -1 : 1;
+        $lastPrice = $signalBars[29]['c'];
+        $earlyMd->setPrevDayLevels('NIFTY', $direction === 1 ? $lastPrice - 1 : null, $direction === -1 ? $lastPrice + 1 : null);
+        $earlyLog = new TradingLogger($cfg, 'opening-test', true);
+        $earlyPnl = new PnLCalculator($cfg, false);
+        $earlyRisk = new RiskManagementEngine($cfg, $earlyPnl);
+        $earlyAccess = new LiveMarketAccess($api, $cfg, $master, $earlyMd, $earlyLog, $names);
+        $earlyExec = new OrderExecutionService($cfg, null, $earlyLog);
+        $earlyEngine = new TradingEngine($cfg, $earlyMd, $earlyAccess, $earlyExec, $earlyRisk, $earlyPnl, $earlyLog, $names);
+        $api->ts = $at;
+        $earlyEngine->onCandleClose($at, null, fn() => $at);
+        check('baseline qualified paper opportunity at ' . date('H:i', $at), $earlyEngine->position() !== null);
+        if ($minutes === 5) {
+            $prior = $earlyMd->idx['NIFTY']['prior_candles'];
+            $earlyMd->idx['NIFTY']['prior_candles'] = [];
+            check('09:20 waits without a validated historical indicator seed',
+                MultiIndexScanner::rank($cfg, $earlyMd, $names, $at)[0]['warming_up']);
+            $earlyMd->idx['NIFTY']['prior_candles'] = $prior;
+            check('09:20 cannot use an old quote or an incomplete opening range',
+                MultiIndexScanner::rank($cfg, $earlyMd, $names, $at + $cfg['quote_max_age_sec'] + 1)[0]['warming_up']
+                && $earlyMd->orb('NIFTY') === null);
+        }
+    }
     foreach ($chain as &$contract) {
         $contract['q']['bid_qty'] = $contract['q']['ask_qty'] = 1000;
     }

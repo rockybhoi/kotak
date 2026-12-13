@@ -82,7 +82,7 @@ return $credentials + [
     'eng_max_trades_session' => 3,
     'eng_max_consecutive_losses' => 2,
     'eng_cooldown_min'     => 10,      // loss ke baad naya entry se pehle wait
-    'eng_entry_start'      => '09:45:00',
+    'eng_entry_start'      => '09:15:00',
     'eng_entry_end'        => '14:45:00',
     'eng_squareoff_time'   => '15:10:00',
     'eng_expiry_exit_time' => '15:00:00', // expiry wale contract ka forced exit

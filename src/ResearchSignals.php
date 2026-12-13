@@ -47,18 +47,21 @@ class ResearchSignals
         return $complete;
     }
 
-    public static function setup(string $profile, array $bars, array $premium, int $dir, int $ts, ?float $prevClose): ?array
+    public static function setup(string $profile, array $bars, array $premium, int $dir, int $ts, ?float $prevClose, array $priorCandles = []): ?array
     {
-        if (count($bars) < 15 || count($premium) < 4) return null;
+        $minimum = $profile === 'reversal' ? 5 : 6;
+        if (count($bars) < $minimum || count($premium) < 4) return null;
         $last = $bars[array_key_last($bars)];
-        if ($ts - ($last['t'] + 60) >= 60) return null;
+        if ($ts < $last['t'] + 60 || $ts - ($last['t'] + 60) >= 60 ||
+            $last['t'] - $bars[count($bars) - $minimum]['t'] !== ($minimum - 1) * 60) return null;
         $recent = array_slice($bars, -5);
         if ($last['t'] - $recent[0]['t'] !== 240) return null;
         [$a, $b, $c, $d] = array_column(array_slice($premium, -4), 'mid');
         $prior = $recent[3];
         $accel = ($last['c'] - 2 * $prior['c'] + $recent[2]['c']) * $dir;
         $aligned = ($last['c'] - $prior['c']) * $dir > 0;
-        $atr = Indicators::atr($bars, 14);
+        $atrBars = count($bars) < 15 ? MomentumEngine::withWarmup($priorCandles, $bars) : $bars;
+        $atr = Indicators::atr($atrBars, 14);
         if (!$aligned || $atr === null || $atr <= 0 || $d <= $c) return null;
 
         $premiumAccel = $d - 2 * $c + $b;

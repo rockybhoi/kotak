@@ -412,12 +412,15 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         return $ltp;
     }
 
-    public function historicalMinuteCandles(string $segment, string $token, int $asOf): array
+    public function historicalMinuteCandles(string $segment, string $token, int $asOf, ?string $sessionDay = null): array
     {
         if (!in_array($segment, ['nse_fo', 'bse_fo'], true) || !ctype_digit($token) || (int)$token <= 0) {
             throw new InvalidArgumentException('Historical futures identifier is invalid.');
         }
-        $day = date('Y-m-d', $asOf);
+        $day = $sessionDay ?? date('Y-m-d', $asOf);
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/D', $day) || $day > date('Y-m-d', $asOf)) {
+            throw new InvalidArgumentException('Historical session date is invalid.');
+        }
         $query = ['neosymbol' => "$segment|$token", 'fromdate' => $day, 'todate' => $day, 'interval' => '1min'];
         $response = $this->request('GET', $this->baseUrl . '/market-data/1.0/historical/details',
             ['Authorization: ' . $this->config['access_token'], 'Content-Type: application/json'], query: $query);

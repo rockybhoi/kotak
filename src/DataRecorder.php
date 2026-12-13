@@ -38,10 +38,11 @@ class DataRecorder
         $this->lastPositionQuote = $observation;
     }
 
-    public function recordWarmup(int $receivedAt, string $name, string $token, array $candles): void
+    public function recordWarmup(int $receivedAt, string $name, string $token, array $candles, bool $prior = false): void
     {
         $this->append(['ts' => $receivedAt, 'idx' => [], 'warmup' => [
             'index' => $name, 'future_token' => $token, 'source' => 'kotak historical 1min', 'candles' => $candles,
+            'prior_session' => $prior,
         ]]);
     }
 

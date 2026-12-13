@@ -97,9 +97,10 @@ function validatePaperRuntime(array $cfg): void
     if ($cfg['eng_max_exposure_pct'] <= 0 || $cfg['eng_max_exposure_pct'] > 1 || empty($cfg['eng_indices'])) {
         throw new RuntimeException('Invalid exposure limit or index configuration.');
     }
-    $previous = '09:15:00';
+    $previous = null;
     foreach (['eng_entry_start', 'eng_entry_end', 'eng_squareoff_time'] as $key) {
-        if (!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $cfg[$key]) || $cfg[$key] <= $previous || $cfg[$key] >= '15:30:00') {
+        if (!preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/D', $cfg[$key]) || $cfg[$key] < '09:15:00' ||
+            ($previous !== null && $cfg[$key] <= $previous) || $cfg[$key] >= '15:30:00') {
             throw new RuntimeException("Invalid session setting: {$key}.");
         }
         $previous = $cfg[$key];

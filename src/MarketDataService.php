@@ -14,7 +14,7 @@ class MarketDataService
     public function register(string $name, string $segment, array $meta = []): void
     {
         $this->idx[$name] = $meta + [
-            'name' => $name, 'segment' => $segment, 'candles' => [], 'cur' => null, 'ltp' => null,
+            'name' => $name, 'segment' => $segment, 'candles' => [], 'prior_candles' => [], 'cur' => null, 'ltp' => null,
             'prev_close' => null, 'day_open' => null, 'day_high' => null, 'day_low' => null,
             'last_cum_vol' => null, 'pv' => 0.0, 'vol' => 0.0, 'tp_sum' => 0.0, 'tp_n' => 0,
             'has_volume' => false, 'closed_flag' => false, 'last_close_ts' => null,
@@ -142,6 +142,33 @@ class MarketDataService
         $this->idx[$name]['closed_flag'] = false;
     }
 
+    public static function previousSession(array $cfg, int $ts): ?string
+    {
+        $day = strtotime('yesterday', $ts);
+        while (date('Y-m-d', $day) >= $cfg['calendar_from']) {
+            if (regularMarketDay($cfg, $day)) return date('Y-m-d', $day);
+            $day = strtotime('yesterday', $day);
+        }
+        return null;
+    }
+
+    public static function priorSessionTail(array $cfg, array $candles, int $ts): array
+    {
+        $day = self::previousSession($cfg, $ts);
+        $count = $cfg['eng_min_candles'];
+        if ($day === null || count($candles) < $count) return [];
+        $tail = array_slice($candles, -$count);
+        $expected = strtotime("$day 15:30:00") - $count * 60;
+        foreach ($tail as $bar) {
+            if (($bar['t'] ?? null) !== $expected) return [];
+            $prices = array_intersect_key($bar, array_flip(['o', 'h', 'l', 'c']));
+            if (count($prices) !== 4 || count(array_filter($prices, fn($p) => is_numeric($p) && is_finite((float)$p) && $p > 0)) !== 4 ||
+                $bar['h'] < max($prices) || $bar['l'] > min($prices)) return [];
+            $expected += 60;
+        }
+        return $tail;
+    }
+
     // Kisi index ki candle abhi close hui? (read-and-clear)
     public function popClosed(string $name): bool
     {
@@ -185,15 +212,19 @@ class MarketDataService
     public function orb(string $name): ?array
     {
         $hi = $lo = null;
-        foreach ($this->candles($name) as $k) {
-            $hm = date('H:i', $k['t']);
-            if ($hm >= '09:15' && $hm < '09:30') {
+        $candles = $this->candles($name);
+        if (!$candles) return null;
+        $last = end($candles);
+        $open = strtotime(date('Y-m-d', $last['t']) . ' 09:15:00');
+        $minutes = [];
+        foreach ($candles as $k) {
+            if ($k['t'] >= $open && $k['t'] < $open + 900 && $k['t'] % 60 === 0) {
                 $hi = $hi === null ? $k['h'] : max($hi, $k['h']);
                 $lo = $lo === null ? $k['l'] : min($lo, $k['l']);
+                $minutes[$k['t']] = true;
             }
         }
-        $last = end($this->idx[$name]['candles']);
-        if ($hi === null || $last === false || date('H:i', $last['t']) < '09:30') return null; // range poori nahi bani
+        if (count($minutes) !== 15 || $last['t'] < $open + 900) return null;
         return ['high' => $hi, 'low' => $lo];
     }
 }

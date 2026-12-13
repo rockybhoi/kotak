@@ -2,7 +2,20 @@
 // MomentumEngine.php - 1-min candles se indicators ka snapshot (pure)
 class MomentumEngine
 {
-    public static function compute(array $cfg, array $candles, ?array $vw, array $lv): ?array
+    public static function withWarmup(array $prior, array $session): array
+    {
+        if (!$prior || !$session) return $session;
+        // Preserve historical price movements without treating the overnight gap as minute momentum.
+        $scale = $session[0]['o'] / $prior[array_key_last($prior)]['c'];
+        foreach ($prior as &$bar) {
+            foreach (['o', 'h', 'l', 'c'] as $field) $bar[$field] *= $scale;
+            $bar['v'] = null;
+        }
+        unset($bar);
+        return array_merge($prior, $session);
+    }
+
+    public static function compute(array $cfg, array $candles, ?array $vw, array $lv, ?array $session = null): ?array
     {
         $n = count($candles);
         if ($n < ($cfg['eng_min_candles'] ?? 30)) return null;
@@ -55,7 +68,7 @@ class MomentumEngine
         if (!empty($lv['orb_high']) && !empty($lv['orb_low'])) {
             $orbS = $c > $lv['orb_high'] ? 1 : ($c < $lv['orb_low'] ? -1 : 0);
         }
-        $c5 = Indicators::aggregate($candles, 5);
+        $c5 = Indicators::aggregate($session ?? $candles, 5);
         $sw = count($c5) >= 6 ? Indicators::swings($c5, 2) : ['high' => null, 'low' => null];
         $bos = 0; // break of structure
         if ($sw['high'] !== null && $c > $sw['high']) $bos = 1;

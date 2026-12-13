@@ -173,47 +173,54 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     if ($seeded) $execLog->info("Restored {$seeded} completed candles from today's matching futures recordings.");
     $warmupAt = time();
     $historySource = [];
-    $pendingHistory = $names;
+    $pendingHistory = [];
+    $previousDay = MarketDataService::previousSession($cfg, $warmupAt);
+    $open = strtotime("$day 09:15:00");
+    foreach ($names as $name) {
+        if ($warmupAt >= $open + 60 && !$md->candles($name)) $pendingHistory[] = [$name, $day];
+        if ($previousDay !== null && $warmupAt < $open + $cfg['eng_min_candles'] * 60
+            && !$md->idx[$name]['prior_candles']) $pendingHistory[] = [$name, $previousDay];
+    }
     $historyRetries = [];
     $historyBudget = $warmupAt + 15;
     while ($pendingHistory) {
-        $name = array_shift($pendingHistory);
-        if ($md->candles($name)) {
-            $historySource[$name] = 'local checkpoint or snapshots';
-        } elseif (time() >= $historyBudget) {
-            $historySource[$name] ??= 'history request deferred after startup retry budget';
-        } elseif ($stopRequested() || $warmupAt < strtotime("$day 09:16:00") || date('H:i:s') >= $until) {
-            $historySource[$name] = 'no completed session candles requested';
-        } else {
-            $token = $md->idx[$name]['future_token'];
-            try {
-                $bars = $api->historicalMinuteCandles($master->segmentOf($name), $token, $warmupAt);
-            } catch (RuntimeException $e) {
-                $historySource[$name] = 'historical request failed (code ' . $e->getCode() . ')';
-                if ($e->getCode() === 429) {
-                    $delay = max(1, $api->retryDelay(5));
-                    if ($delay >= $historyBudget - time()) {
-                        $historyBudget = time();
-                    } else {
-                        for ($i = 0; $i < $delay && !$stopRequested(); $i++) sleep(1);
-                        if (!isset($historyRetries[$name])) {
-                            $historyRetries[$name] = true;
-                            $pendingHistory[] = $name;
-                        }
+        [$name, $historyDay] = array_shift($pendingHistory);
+        if (time() >= $historyBudget || $stopRequested() || date('H:i:s') >= $until) break;
+        $prior = $historyDay !== $day;
+        $key = "$name/$historyDay";
+        $token = $md->idx[$name]['future_token'];
+        try {
+            $bars = $api->historicalMinuteCandles($master->segmentOf($name), $token, $warmupAt, $historyDay);
+        } catch (RuntimeException $e) {
+            $historySource[$key] = 'historical request failed (code ' . $e->getCode() . ')';
+            if ($e->getCode() === 429) {
+                $delay = max(1, $api->retryDelay(5));
+                if ($delay >= $historyBudget - time()) {
+                    $historyBudget = time();
+                } else {
+                    for ($i = 0; $i < $delay && !$stopRequested(); $i++) sleep(1);
+                    if (!isset($historyRetries[$key])) {
+                        $historyRetries[$key] = true;
+                        $pendingHistory[] = [$name, $historyDay];
                     }
                 }
-                continue;
             }
-            $historySource[$name] = $bars ? 'kotak historical 1min' : 'historical response had no completed candles';
-            if ($bars) {
-                $recorder->recordWarmup(time(), $name, $token, $bars);
-                $md->seedWarmup($name, $bars);
-            }
+            continue;
+        }
+        if ($prior) $bars = MarketDataService::priorSessionTail($cfg, $bars, $warmupAt);
+        $historySource[$key] = $bars ? 'kotak historical 1min' : 'historical response lacked usable completed candles';
+        if ($bars) {
+            $recorder->recordWarmup(time(), $name, $token, $bars, $prior);
+            if ($prior) $md->idx[$name]['prior_candles'] = $bars;
+            else $md->seedWarmup($name, $bars);
         }
     }
     foreach ($names as $name) {
         $execLog->decision('candle_warmup', ['index' => $name, 'timeframe' => '1min',
-            'source' => $historySource[$name], 'retried' => isset($historyRetries[$name]),
+            'source' => $historySource["$name/$day"] ?? ($md->candles($name) ? 'local checkpoint or snapshots' : null),
+            'prior_source' => $historySource["$name/$previousDay"] ?? null,
+            'prior_count' => count($md->idx[$name]['prior_candles']),
+            'retried' => isset($historyRetries["$name/$day"]) || isset($historyRetries["$name/$previousDay"]),
             'count' => count($md->candles($name)), 'latest_completed_at' => $md->idx[$name]['last_close_ts']]);
     }
     $entryTime = static function () use ($stopRequested, $day, $until): ?int {
@@ -229,7 +236,20 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $sawFresh = $recordedCandles = false;
     $lastOiCoverage = null;
     $warmup = [];
-    foreach ($names as $name) $warmup[$name] = count($md->candles($name));
+    $priorWarmup = [];
+    foreach ($names as $name) {
+        $warmup[$name] = count($md->candles($name));
+        $priorWarmup[$name] = count($md->idx[$name]['prior_candles']);
+    }
+    $earliestEntry = [
+        'baseline' => max($cfg['eng_entry_start'], '09:20:00'),
+        'reversal' => max($cfg['eng_entry_start'], '09:20:00'),
+        'price_action' => max($cfg['eng_entry_start'], '09:21:00'),
+        'oi_momentum' => max($cfg['eng_entry_start'], '09:21:00'),
+        'scalping' => max($cfg['eng_entry_start'], '09:25:00'),
+        'opening' => '09:32:00',
+        'hero_zero' => ResearchSignals::policy($cfg, 'hero_zero')['eng_entry_start'],
+    ];
     $capital = max(0, $cfg['total_capital'] + min(0, $pnl->dayNet()));
     $nextHealth = time() + 1800;
     $firstQuote = $firstEvaluation = $lastQuote = null;
@@ -238,15 +258,20 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         'telegram_chat_verified' => $cloud ? true : null, 'indices' => $names,
         'unavailable_indices' => array_values($missing), 'sensex' => in_array('SENSEX', $names, true),
         'completed_candles_by_index' => $warmup, 'configured_warmup' => $cfg['eng_min_candles'],
+        'prior_candles_by_index' => $priorWarmup, 'earliest_eligible_ist_with_data' => $earliestEntry,
         'oi_status' => 'awaiting first market sample', 'recorder' => 'writable', 'risk_state_loaded' => true,
         'risk_reconciled' => $cloud ? true : null, 'resumed_position' => $position !== null, 'capital_before_exposure' => $capital]);
     $execLog->decision('strategy_config', array_filter($cfg, static fn($key) => str_starts_with($key, 'eng_') ||
         in_array($key, ['total_capital', 'max_daily_loss', 'quote_max_age_sec', 'charges', 'shadow_affordable_selection'], true), ARRAY_FILTER_USE_KEY));
-    $execLog->notify(Telegram::esc("PAPER initialized at " . date('H:i:s') . " IST | {$strategyVersion}\n"
+    $execLog->notify(Telegram::esc("PAPER started at " . date('H:i:s', strtotime($startedAt))
+        . " IST | ready at " . date('H:i:s') . " IST | {$strategyVersion}\n"
         . "Commit {$revision} | engine.php only\nKotak authenticated | master: " . implode(', ', $names)
         . ($missing ? ' | excluded: ' . implode(', ', $missing) : '')
         . "\nCompleted candles (warm-up {$cfg['eng_min_candles']}): " . implode(', ', array_map(
             fn($name) => $name . ' ' . $warmup[$name], $names))
+        . "\nValidated prior candles: " . implode(', ', array_map(fn($name) => $name . ' ' . $priorWarmup[$name], $names))
+        . "\nEarliest with sufficient data (IST): " . implode(', ', array_map(
+            fn($profile) => str_replace('_', ' ', $profile) . ' ' . substr($earliestEntry[$profile], 0, 5), array_keys($earliestEntry)))
         . "\nOI awaiting market data | recorder writable | risk " . ($cloud ? 'reconciled' : 'loaded')
         . " | paper capital before exposure INR {$capital}" . ($position ? ' | resumed paper position' : '')));
 
@@ -303,7 +328,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                     $lastQuote = max(array_column($fresh, 'quote_ts'));
                     if ($firstQuote === null) {
                         $firstQuote = $lastQuote;
-                        $execLog->decision('first_market_data', ['broker_quote_ts' => $firstQuote, 'indices' => array_keys($fresh)], $ts);
+                        $execLog->decision('first_market_data', ['source' => 'kotak REST', 'broker_quote_ts' => $firstQuote, 'indices' => array_keys($fresh)], $ts);
                     }
                 }
                 $status = $fresh ? 'market data available' : 'no fresh market data';
@@ -319,7 +344,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                         $coverageText[] = $name . ' futures ' . ($coverage['fresh_futures_oi'] ? 'yes' : 'no')
                             . ', options ' . ($coverage['fresh_option_oi_quotes'] ?? 'not sampled');
                     }
-                    $execLog->notify(Telegram::esc('PAPER running | ' . $status . ' | last broker quote '
+                    $execLog->notify(Telegram::esc('PAPER running | REST ' . $status . ' | last broker quote '
                         . ($lastQuote !== null ? date('H:i:s', $lastQuote) . ' IST' : 'unavailable')
                         . "\n" . $execLog->phaseStatistics()
                         . "\nLast observed fresh OI: " . ($coverageText ? implode(' | ', $coverageText) : 'awaiting samples')));

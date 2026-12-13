@@ -76,6 +76,46 @@ researchCheck('reversal requires a higher low and premium reclaim with underlyin
     ResearchSignals::setup('reversal', $bars, $samples([10, 6, 8, 11]), 1, $signalTime, 99) !== null &&
     ResearchSignals::setup('reversal', $bars, $samples([10, 6, 5, 11]), 1, $signalTime, 99) === null);
 
+$priorEnd = strtotime('2026-12-09 15:30:00');
+$prior = [];
+for ($i = 30; $i > 0; $i--) {
+    $prior[] = ['t' => $priorEnd - $i * 60, 'o' => 99, 'h' => 101, 'l' => 98, 'c' => 100, 'v' => null];
+}
+foreach ([5, 6, 10, 15, 30] as $minutes) {
+    $now = $open + $minutes * 60;
+    $session = [];
+    for ($i = 0; $i < $minutes; $i++) {
+        $close = $i === $minutes - 1 ? 101.1 : 100.2 - ($minutes - 2 - $i) * 0.1;
+        $session[] = ['t' => $open + $i * 60, 'o' => $close - 0.2, 'h' => $close + 0.5,
+            'l' => $close - 1, 'c' => $close, 'v' => null];
+    }
+    $clock = date('H:i:s', $now);
+    foreach (ResearchSignals::PROFILES as $profile) {
+        $policyAtOpen = ResearchSignals::policy($cfg, $profile);
+        $inside = $clock >= $policyAtOpen['eng_entry_start'] && $clock <= $policyAtOpen['eng_entry_end'];
+        $premium = $samples($profile === 'reversal' ? [10, 6, 8, 11] : [7, 8, 9, 11]);
+        $setup = ResearchSignals::setup($profile, $session, $premium, 1, $now, 99, $prior);
+        $eligible = $inside && $setup !== null;
+        $expected = match ($profile) {
+            'reversal' => true,
+            'price_action', 'oi_momentum' => $minutes >= 6,
+            'scalping' => $minutes >= 10,
+            default => false,
+        };
+        researchCheck("$profile time and setup eligibility at " . substr($clock, 0, 5), $eligible === $expected);
+    }
+    if ($minutes === 5) {
+        researchCheck('09:20 reversal still needs sufficient ATR and cannot use a forming session bar',
+            ResearchSignals::setup('reversal', $session, $samples([10, 6, 8, 11]), 1, $now, 99) === null &&
+            ResearchSignals::setup('reversal', $session, $samples([10, 6, 8, 11]), 1, $now - 1, 99, $prior) === null);
+    }
+}
+$row = ['ts' => $open, 'idx' => [], 'warmup' => ['prior_session' => true, 'candles' => $prior]];
+$before = ['ts' => $open - 1, 'idx' => []];
+$after = ['ts' => $open + 1, 'idx' => []];
+researchCheck('forward research receives prior warm-up in receipt order',
+    iterator_to_array(ResearchReplay::withPriorWarmup([$before, $after], [$row]), false) === [$before, $row, $after]);
+
 $policy = ResearchSignals::policy($cfg, 'scalping');
 $candidate = ['key' => 'SENSEX|1', 'index' => 'SENSEX', 'symbol' => 'TEST', 'profile' => 'scalping', 'lot' => 20, 'tick' => 0.05,
     'expiry' => strtotime('2026-12-17 23:59:59'), 'policy' => $policy, 'exchange' => 'BSE', 'dir' => 1,
@@ -136,10 +176,14 @@ researchCheck('split gzip captures retain both phases and reset rows do not coun
 $progress = [];
 $live = [['ts' => $ts, 'idx' => ['SENSEX' => ['fq' => ['quote_ts' => $ts, 'ltp' => 84400]]],
     'research_stream' => 'kotak-sfeed']];
-ResearchReplay::runDay($cfg, $live, function ($ts, $rows, $books) use (&$progress) {
+$liveReport = ResearchReplay::runDay($cfg, $live, function ($ts, $rows, $books) use (&$progress) {
     $progress[] = [$ts, $rows, count($books)];
 });
 researchCheck('forward progress is emitted before the input ends', $progress === [[$ts, 1, 7]]);
+researchCheck('stream coverage distinguishes observed SENSEX quotes from absent BANKEX quotes',
+    $liveReport['coverage']['stream_futures_by_index']['SENSEX'] === 1 &&
+    $liveReport['coverage']['stream_futures_by_index']['BANKEX'] === 0 &&
+    str_contains(ResearchReplay::summary($liveReport), 'BANKEX 0'));
 $altCfg = $cfg;
 $altCfg['charges']['brokerage_opt'] = 10.0;
 $baselineFees = (new PnLCalculator($cfg, false))->charges(2000, 3000, 'BSE', 'opt', $ts);
