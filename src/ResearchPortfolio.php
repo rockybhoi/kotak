@@ -111,7 +111,7 @@ class ResearchPortfolio
 
     private function cash(int $ts): float
     {
-        return max(0.0, $this->cfg['total_capital'] + min(0.0, $this->pnl->dayNet($ts)));
+        return $this->pnl->availablePaperCapital($ts);
     }
 
     private function feesReserved(array $c, float $entry, int $qty, int $ts): float
@@ -212,7 +212,7 @@ class ResearchPortfolio
         $projectedBid = $q['bid'] + $c['gain'];
         $projectedSale = max($tick, $projectedBid * (1 - $slippage));
         $friction = $entry - $q['bid'] + ($projectedBid - $projectedSale) +
-            $this->pnl->charges($entry * $size['qty'], $projectedSale * $size['qty'], $c['exchange'], $ts) / $size['qty'];
+            $this->pnl->charges($entry * $size['qty'], $projectedSale * $size['qty'], $c['exchange'], 'opt', $ts) / $size['qty'];
         if ($c['gain'] < $cfg['eng_min_edge_multiple'] * $friction ||
             $c['gain'] - $friction < $cfg['eng_min_rr'] * ($fullPremium ? $entry : $riskUnit)) {
             $this->pending = null;
@@ -275,6 +275,9 @@ class ResearchPortfolio
         $brokerage = 2 * count($this->trades) * ($this->cfg['charges']['brokerage_opt'] ?? $this->cfg['charges']['brokerage_flat']);
         return ['capital' => $this->cfg['total_capital'], 'signals' => $this->signals,
             'reserved_cash' => round($reserved, 2), 'available_capital' => round($this->availableCapital($ts), 2),
+            'pending_reservation' => round($this->pending['reserved_cash'] ?? 0, 2),
+            'open_exposure' => round(($position['entry'] ?? 0) * ($position['qty'] ?? 0), 2),
+            'remaining_daily_risk' => round($this->pnl->remainingDailyRisk($ts), 2),
             'peak_committed' => round($this->peakCommitted, 2),
             'brokerage' => round($brokerage, 2), 'other_charges' => round(array_sum(array_column($this->trades, 'charges')) - $brokerage, 2),
             'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades, 'offers' => $this->offered,

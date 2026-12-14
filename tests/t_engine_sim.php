@@ -2,7 +2,11 @@
 // End-to-end: LiveMarketAccess + master + TradingEngine (paper execution through a local broker fixture) on a simulated trending session.
 require __DIR__ . '/test_config.php';
 mt_srand(11);
+// This existing tape exercises fills and stops with the original capital fixture.
+$previousCapital = getenv('KOTAK_PAPER_CAPITAL');
+putenv('KOTAK_PAPER_CAPITAL=20000');
 $cfg = testConfig();
+putenv($previousCapital === false ? 'KOTAK_PAPER_CAPITAL' : 'KOTAK_PAPER_CAPITAL=' . $previousCapital);
 $cfg['paper_trade'] = true;
 $day = date('Y-m-d'); $off = 315511200; $expTs = strtotime("$day +3 days");
 $rows = [['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'pOptionType', 'dStrikePrice;', 'lExpiryDate', 'lLotSize']];

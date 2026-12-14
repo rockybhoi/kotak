@@ -10,7 +10,7 @@ if (isset($opt['capital'])) {
         fwrite(STDERR, "Research capital must be positive and within the paper capital limit.\n");
         exit(1);
     }
-    $cfg['total_capital'] = $capital;
+    $cfg = PositionSizingEngine::withCapital($cfg, $capital);
 }
 
 if (isset($opt['stream'])) {

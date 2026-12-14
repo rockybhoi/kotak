@@ -530,6 +530,18 @@ class KotakNeoAPI implements OrderBroker, MarketDataBroker
         return isset($order['ordSt']) ? strtolower(trim((string)$order['ordSt'])) : null;
     }
 
+    public function getFnoLimits(): ?array
+    {
+        $response = $this->request('POST', $this->baseUrl . '/quick/user/limits', [
+            'Auth: ' . $this->tradingToken, 'Sid: ' . $this->tradingSid,
+            'neo-fin-key: neotradeapi', 'Content-Type: application/x-www-form-urlencoded',
+        ], http_build_query(['jData' => json_encode(['seg' => 'FO', 'exch' => 'ALL', 'prod' => $this->config['fo_product']], JSON_THROW_ON_ERROR)]));
+        if (($response['stat'] ?? null) !== 'Ok' || (string)($response['stCode'] ?? '') !== '200' ||
+            !is_numeric($response['Net'] ?? null) || !is_finite((float)$response['Net'])) return null;
+        $cash = $response['NotionalCash'] ?? null;
+        return ['net' => (float)$response['Net'], 'notional_cash' => is_numeric($cash) && is_finite((float)$cash) ? (float)$cash : null];
+    }
+
     public function getOrderBook(): ?array
     {
         if (!empty($this->config['paper_trade'])) return [];

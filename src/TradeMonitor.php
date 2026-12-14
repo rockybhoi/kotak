@@ -93,7 +93,7 @@ class TradeMonitor
         ]);
         $this->risk->onExit($res['net'], $ts);
         $trade = $pos + ['exit' => $exitPx, 'exit_ts' => $ts, 'reason' => $reason] + $res;
-        $available = max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
+        $available = $this->pnl->availablePaperCapital($ts);
         $this->log->decision('exit', [
             'WHY_EXIT' => $reason, 'symbol' => $pos['symbol'], 'index' => $pos['index'], 'regime' => $pos['regime'], 'confidence' => $pos['confidence'],
             'entry' => $pos['entry'], 'exit' => $exitPx, 'qty' => $pos['qty'], 'gross' => $res['gross'], 'charges' => $res['charges'], 'net' => $res['net'],

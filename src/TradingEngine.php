@@ -113,7 +113,7 @@ class TradingEngine
         $ranked = [];
         $scan = [];
         $exposureAtScan = $this->openExposure();
-        $availableCapital = $diagnostics ? max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts))) : null;
+        $availableCapital = $diagnostics ? $this->pnl->availablePaperCapital($ts) : null;
         [$allowed, $riskReason] = $this->risk->canEnter($ts, $this->openExposure());
         // Drop inactive contracts to bound memory when strikes change.
         $this->optionSamples = array_filter($this->optionSamples,
@@ -353,7 +353,7 @@ class TradingEngine
         $distance = PositionSizingEngine::stopDistance($this->cfg, $entry, $best['greeks']['delta'], $row['m']['atr']);
         $stop = roundToTick(max($tick, $entry - $distance), $tick);
         $stopFill = roundToTick(max($tick, $stop * (1 - $this->cfg['eng_paper_slippage_pct'] / 100)), $tick);
-        $capital = max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)));
+        $capital = $this->pnl->availablePaperCapital($ts);
         $size = PositionSizingEngine::size($this->cfg, $entry, $entry - $stopFill, (int)$best['lot'], $capital, $this->openExposure(), $this->pnl, $exchange, $stopFill, $ts);
         $ev = EntrySignalEngine::evaluate($this->cfg, $row, $best, $size, $distance);
         $checks = array_map(fn($c) => ['pass' => $c['pass'], 'avail' => $c['avail'], 'note' => $c['note']], $ev['checks']);
@@ -411,18 +411,21 @@ class TradingEngine
         $this->risk->onEntry($pos);
         $this->exec->acknowledgePersisted($fill);
         if ($st['ok']) $this->exec->acknowledgePersisted($st);
+        $cost = round($entry * $qty, 2);
+        $fees = $this->pnl->charges($cost, $pos['target'] * $qty, $pos['exchange'], 'opt', $ts);
         $this->log->decision('entry', [
             'WHY_TRADE' => $top['regime']['regime'] . ' / ' . $top['reasons'][0], 'WHY_THIS_INDEX' => $top['index'] . ' score ' . round($top['score'], 3) . ' (best of ' . count($this->names) . ')',
             'WHY_THIS_STRIKE' => $best['symbol'] . ' delta ' . round($best['greeks']['delta'], 2) . ' iv ' . round($best['greeks']['iv'] * 100, 1) . '% theta/min ' . round($best['greeks']['theta_min'], 3) . ' exp_net ' . round($best['exp']['net'], 2) . ($best['expiry_day'] ? ' [expiry day]' : ''),
             'WHY_THIS_ENTRY' => 'confidence ' . $ev['confidence'] . ' (uncalibrated) rr ' . $ev['rr'], 'checks' => $checks,
-            'entry' => $entry, 'qty' => $qty, 'sl' => $sl, 'target' => $pos['target'], 'risk_rs' => $size['risk_rs'], 'cost' => round($entry * $qty, 2),
+            'entry' => $entry, 'qty' => $qty, 'sl' => $sl, 'target' => $pos['target'], 'risk_rs' => $size['risk_rs'],
+            'cost' => $cost, 'committed' => $cost + $fees,
             'fill_estimated' => !empty($fill['estimated']), 'partial' => !empty($fill['partial']),
         ], $ts);
-        $cost = round($entry * $qty, 2);
-        $fees = $this->pnl->charges($cost, $pos['target'] * $qty, $pos['exchange'], 'opt', $ts);
-        $available = round(max(0, $this->cfg['total_capital'] + min(0, $this->pnl->dayNet($ts)) - $cost - $fees), 2);
+        $available = round($this->pnl->availablePaperCapital($ts, $cost + $fees), 2);
         $this->log->notify("🚀 <b>BASELINE ENTRY</b> {$top['index']} {$best['symbol']}\n" . Telegram::esc($top['regime']['regime'] . ' / ' . $top['reasons'][0])
             . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nPremium INR {$cost} | Fees at target INR {$fees} | Available INR {$available}"
+            . sprintf("\nPaper committed INR %.2f | Daily risk remaining INR %.2f", $cost + $fees,
+                max(0, $this->pnl->remainingDailyRisk($ts) - $size['risk_rs']))
             . "\nModeled risk INR {$size['risk_rs']} | Signal score {$ev['confidence']} (uncalibrated)", false);
         if (empty($st['ok'])) {
             $this->log->alert('Protective SL place nahi hua (' . ($st['reason'] ?? '') . '). Position turant exit kar raha hu.');

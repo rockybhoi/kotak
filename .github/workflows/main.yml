@@ -42,6 +42,7 @@ concurrency:
 env:
   TZ: Asia/Kolkata
   XDEBUG_MODE: "off"
+  KOTAK_PAPER_CAPITAL: ${{ vars.KOTAK_PAPER_CAPITAL }}
 
 jobs:
   tests:

@@ -98,6 +98,16 @@ class PnLCalculator
         return (float)$this->readLedger($ts)['net_pnl'];
     }
 
+    public function availablePaperCapital(?int $ts = null, float $committed = 0.0): float
+    {
+        return max(0, $this->cfg['total_capital'] + min(0, $this->dayNet($ts)) - $committed);
+    }
+
+    public function remainingDailyRisk(?int $ts = null): float
+    {
+        return max(0, $this->cfg['max_daily_loss'] + min(0, $this->dayNet($ts)));
+    }
+
     public function readLedger(?int $ts = null): array
     {
         $f = $this->ledgerFile($ts);

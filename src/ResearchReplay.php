@@ -91,6 +91,19 @@ class ResearchReplay
                     $pins['fresh_quote'] ?? 0, count($forward['expired_entries'] ?? []));
                 if ($attribution) $lines[] = 'Forward fills by strategy ' . implode(', ', array_map(
                     fn($name) => $name . ' ' . $attribution[$name], array_keys($attribution)));
+                if (isset($forward['remaining_daily_risk'])) {
+                    $lines[] = sprintf('Unified INR | configured %.2f | available %.2f | pending %.2f | open premium %.2f | daily risk left %.2f',
+                        $forward['capital'], $forward['available_capital'], $forward['pending_reservation'],
+                        $forward['open_exposure'], $forward['remaining_daily_risk']);
+                }
+                if ($trade = end($forward['trades'])) {
+                    $lines[] = sprintf('Last unified paper exit | %s %s %s x%d | %.2f to %.2f | SL %.2f | target %.2f | gross %.2f | fees %.2f | net %.2f',
+                        $trade['profile'], $trade['index'], $trade['symbol'], $trade['qty'], $trade['entry'], $trade['exit'],
+                        $trade['sl0'], $trade['target'], $trade['gross'], $trade['charges'], $trade['net']);
+                }
+                if ($reason = array_key_first($forward['rejections'])) {
+                    $lines[] = "Unified top rejection: $reason ({$forward['rejections'][$reason]})";
+                }
             }
             $lines[] = 'Archive replays use separate virtual ledgers';
         }

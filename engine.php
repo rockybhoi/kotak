@@ -78,6 +78,8 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     $execLog->info("PAPER | {$day} Asia/Kolkata | {$services} | end {$until}");
     if (isset($opt['check'])) {
         $execLog->info('Offline preflight passed for paper mode, risk state, snapshot storage and credential format. Session today: ' . ($scheduled ? 'scheduled' : 'closed') . '.');
+        $execLog->info(sprintf('PAPER | capital INR %.2f | premium cap INR %.2f | trade risk INR %.2f | daily loss cap INR %.2f | live disabled',
+            $cfg['total_capital'], $cfg['eng_premium_budget'], $cfg['eng_risk_per_trade'], $cfg['max_daily_loss']));
         return 0;
     }
     if (!$scheduled) {
@@ -250,7 +252,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         'opening' => '09:32:00',
         'hero_zero' => ResearchSignals::policy($cfg, 'hero_zero')['eng_entry_start'],
     ];
-    $capital = max(0, $cfg['total_capital'] + min(0, $pnl->dayNet()));
+    $exposure = $position === null ? 0 : $position['entry'] * $position['qty'];
+    $committed = $exposure + ($position === null ? 0 : $pnl->charges($exposure, $position['target'] * $position['qty'], $position['exchange']));
+    $capital = $pnl->availablePaperCapital(null, $committed);
     $nextHealth = time() + 1800;
     $firstQuote = $firstEvaluation = $lastQuote = null;
     $execLog->decision('runtime_readiness', ['paper' => true, 'commit' => $revision, 'strategy' => $strategyVersion,
@@ -260,7 +264,10 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         'completed_candles_by_index' => $warmup, 'configured_warmup' => $cfg['eng_min_candles'],
         'prior_candles_by_index' => $priorWarmup, 'earliest_eligible_ist_with_data' => $earliestEntry,
         'oi_status' => 'awaiting first market sample', 'recorder' => 'writable', 'risk_state_loaded' => true,
-        'risk_reconciled' => $cloud ? true : null, 'resumed_position' => $position !== null, 'capital_before_exposure' => $capital]);
+        'risk_reconciled' => $cloud ? true : null, 'resumed_position' => $position !== null,
+        'configured_capital' => $cfg['total_capital'], 'available_paper_capital' => $capital,
+        'open_exposure' => $exposure, 'committed_capital' => $committed, 'daily_risk_remaining' => $pnl->remainingDailyRisk(),
+        'verified_broker_funds' => null, 'live_readiness' => 'FAIL']);
     $execLog->decision('strategy_config', array_filter($cfg, static fn($key) => str_starts_with($key, 'eng_') ||
         in_array($key, ['total_capital', 'max_daily_loss', 'quote_max_age_sec', 'charges', 'shadow_affordable_selection'], true), ARRAY_FILTER_USE_KEY));
     $execLog->notify(Telegram::esc("PAPER started at " . date('H:i:s', strtotime($startedAt))
@@ -273,7 +280,9 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
         . "\nEarliest with sufficient data (IST): " . implode(', ', array_map(
             fn($profile) => str_replace('_', ' ', $profile) . ' ' . substr($earliestEntry[$profile], 0, 5), array_keys($earliestEntry)))
         . "\nOI awaiting market data | recorder writable | risk " . ($cloud ? 'reconciled' : 'loaded')
-        . " | paper capital before exposure INR {$capital}" . ($position ? ' | resumed paper position' : '')));
+        . sprintf("\nPaper capital INR %.2f | available INR %.2f | reserved/pending INR 0.00 | open premium INR %.2f | committed incl. fees INR %.2f"
+            . "\nDaily risk remaining INR %.2f | LIVE DISABLED (readiness FAIL) | broker funds unverified",
+            $cfg['total_capital'], $capital, $exposure, $committed, $pnl->remainingDailyRisk())));
 
     $feed = null;
     $feedStop = "$data/research-stop-$runId";
@@ -286,6 +295,7 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
                 '--forward-report', "$data/research-forward-$day.json"],
                 [0 => ['pipe', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes, __DIR__,
                 ['PATH' => getenv('PATH'), 'HOME' => getenv('HOME'),
+                    'KOTAK_PAPER_CAPITAL' => (string)$cfg['total_capital'],
                     'KOTAK_PAPER_OPTION_BROKERAGE' => (string)$cfg['charges']['brokerage_opt']]);
             if (!is_resource($feed)) throw new RuntimeException('SFeed recorder could not start.');
             try {
@@ -302,6 +312,18 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
             $feed = null;
             $execLog->info('Experimental SFeed startup unavailable. REST remains active.');
         }
+    }
+    if ($cloud && $phase === 'morning' && $tg->enabled()) {
+        try {
+            $funds = $api->getFnoLimits();
+        } catch (Throwable $e) {
+            $funds = null;
+        }
+        $execLog->notify(Telegram::esc($funds === null
+            ? 'Broker F&O limits unavailable | PAPER | LIVE DISABLED'
+            : sprintf('Broker-reported F&O net limit INR %.2f%s | PAPER uses INR %.2f simulated | LIVE DISABLED',
+                $funds['net'], $funds['notional_cash'] === null ? '' : sprintf(' | notional cash INR %.2f', $funds['notional_cash']),
+                $cfg['total_capital'])));
     }
     try {
         while (!$stopRequested() && date('Y-m-d') === $day && date('H:i:s') < $until) {

@@ -28,11 +28,15 @@ if ($paperBrokerage === false || !is_finite($paperBrokerage) || $paperBrokerage 
     throw new RuntimeException('Invalid paper options brokerage amount.');
 }
 
-return $credentials + [
+$paperCapital = getenv('KOTAK_PAPER_CAPITAL');
+$paperCapital = $paperCapital === false || $paperCapital === '' ? 14000.0 : filter_var($paperCapital, FILTER_VALIDATE_FLOAT);
+if ($paperCapital === false) throw new RuntimeException('Invalid KOTAK_PAPER_CAPITAL amount.');
+
+$cfg = $credentials + [
     // ---------- Global ----------
     'paper_trade'          => true,    // This build requires paper mode
     'legacy_paper_strategy' => null,   // One explicitly selected legacy PHP filename, for isolated validation
-    'total_capital'        => 20000,
+    'total_capital'        => 20000,   // Reference capital and ceiling for proportional paper limits
     'max_daily_loss'       => 1500,    // sabhi bots ka combined net loss limit (shared ledger)
     'fo_product'           => 'MIS',
     'ssl_verify'           => true,    // TLS verification is enforced by KotakNeoAPI
@@ -164,3 +168,5 @@ return $credentials + [
     'rec_offsets'          => [-3, -2, -1, 0, 1, 2, 3],
     'bt_oos_fraction'      => 0.4,
 ];
+
+return PositionSizingEngine::withCapital($cfg, $paperCapital);

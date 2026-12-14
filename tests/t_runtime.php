@@ -7,10 +7,12 @@ class RuntimeFakeApi extends KotakNeoAPI
 {
     public array $responses = [];
     public array $methods = [];
+    public array $requestPaths = [];
 
     protected function sendRequest(string $method, string $url, array $headers, ?string $body): array
     {
         $this->methods[] = $method;
+        $this->requestPaths[] = parse_url($url, PHP_URL_PATH);
         if (!$this->responses) throw new LogicException('Unexpected request.');
         return array_shift($this->responses);
     }
@@ -53,9 +55,53 @@ function checkRuntime(string $name, bool $passed): void
 }
 
 $failed = 0;
+$previousCapital = getenv('KOTAK_PAPER_CAPITAL');
+putenv('KOTAK_PAPER_CAPITAL');
+$capitalCfg = testConfig();
+putenv('KOTAK_PAPER_CAPITAL=20000');
+$referenceCfg = testConfig();
+putenv($previousCapital === false ? 'KOTAK_PAPER_CAPITAL' : 'KOTAK_PAPER_CAPITAL=' . $previousCapital);
+checkRuntime('default 14000 paper capital preserves prior risk proportions',
+    $capitalCfg['total_capital'] === 14000.0 && $capitalCfg['max_daily_loss'] === 1050.0 &&
+    $capitalCfg['eng_risk_per_trade'] === 700.0 && $capitalCfg['eng_premium_budget'] === 5950.0 &&
+    $capitalCfg['eng_max_exposure_pct'] === 0.5 && PositionSizingEngine::withCapital($referenceCfg, 14000)['eng_premium_budget'] === 5950.0);
+$paperLedger = new PnLCalculator($capitalCfg, false);
+$at = strtotime('2026-12-15 10:00:00');
+$size = PositionSizingEngine::size($capitalCfg, 90, 8, 65, 14000, 0, $paperLedger, 'NSE', 82, $at);
+checkRuntime('one actual 65-unit lot fits only after including premium and estimated stop charges',
+    $size['qty'] === 65 && $size['cost'] === 5850.0 &&
+    $size['risk_rs'] === round(520 + $paperLedger->charges(5850, 5330, 'NSE', 'opt', $at), 2));
+$thinCash = PositionSizingEngine::size(array_replace($capitalCfg, ['eng_max_exposure_pct' => 1]),
+    90, 8, 65, 5851, 0, $paperLedger, 'NSE', 82, $at);
+checkRuntime('premium that fits by itself is rejected when the estimated fees exceed available cash',
+    $thinCash['qty'] === 0 && in_array('one lot and charges exceed available capital', $thinCash['reject'], true));
+$loss = $paperLedger->record(['entry' => 100, 'exit' => 95, 'qty' => 65, 'ts' => $at]);
+checkRuntime('realized loss and outstanding reservation reduce available cash and daily risk',
+    abs($paperLedger->availablePaperCapital($at, 1000) - (13000 + $loss['net'])) < 0.001 &&
+    abs($paperLedger->remainingDailyRisk($at) - (1050 + $loss['net'])) < 0.001);
+try {
+    PositionSizingEngine::withCapital($referenceCfg, 20001);
+    checkRuntime('paper allocation above the reference ceiling is blocked', false);
+} catch (InvalidArgumentException $e) {
+    checkRuntime('paper allocation above the reference ceiling is blocked', true);
+}
 $cfg = testConfig();
 $cfg['totp_secret'] = 'JBSWY3DPEHPK3PXP';
 $cfg['min_call_gap'] = 0;
+$fundsApi = new RuntimeFakeApi($cfg);
+$fundsApi->responses = [...RuntimeFakeApi::loginResponses(),
+    [200, '{"stat":"Ok","stCode":200,"Net":"5432.10","NotionalCash":"1000","EntityId":"account-private"}', 0],
+    [200, '{"stat":"Not_Ok","Net":"14000"}', 0]];
+$fundsApi->login();
+checkRuntime('read-only F&O limits expose verified numerical fields and do not assume a deposit amount',
+    $fundsApi->getFnoLimits() === ['net' => 5432.1, 'notional_cash' => 1000.0] &&
+    $fundsApi->getFnoLimits() === null && array_slice($fundsApi->requestPaths, -2) === ['/quick/user/limits', '/quick/user/limits']);
+try {
+    new KotakNeoAPI(array_replace($cfg, ['paper_trade' => false]));
+    checkRuntime('verified funds cannot enable live execution', false);
+} catch (RuntimeException $e) {
+    checkRuntime('verified funds cannot enable live execution', str_contains($e->getMessage(), 'paper'));
+}
 validateBrokerCredentials($cfg);
 validatePaperRuntime($cfg);
 checkRuntime('default configuration requires no watchlist', !isset($cfg['watchlist']) && in_array('NIFTY', $cfg['eng_indices'], true));

@@ -110,10 +110,15 @@ class BacktestingEngine
             $engine->forceExit('end of session', (int)$last['ts']);
         }
 
-        $skips = $trace = [];
+        $skips = $trace = $rejections = [];
+        $peakCommitted = 0.0;
         foreach ($log->mem as $m) {
             if ($m[0] !== '{') continue;
             $j = json_decode($m, true);
+            if (($j['type'] ?? '') === 'entry') $peakCommitted = max($peakCommitted, $j['committed'] ?? 0);
+            if (($j['type'] ?? '') === 'candidate' && ($j['decision'] ?? '') === 'NO TRADE') {
+                foreach ($j['reasons'] ?? [] as $reason) $rejections[$reason] = ($rejections[$reason] ?? 0) + 1;
+            }
             if (isset($cfg['replay_symbol']) && ($j['type'] ?? '') === 'candidate' && ($j['symbol'] ?? '') === $cfg['replay_symbol']) $trace[] = $j;
             if (($j['type'] ?? '') === 'skip') {
                 $k = explode(':', (string)$j['WHY_SKIP'])[0] . (isset(explode(':', (string)$j['WHY_SKIP'])[1]) ? ':' . trim(explode(':', (string)$j['WHY_SKIP'])[1]) : '');
@@ -126,7 +131,9 @@ class BacktestingEngine
         $trades = $engine->trades;
         foreach ($trades as &$t) $t['date'] = date('Y-m-d', $t['entry_ts']);
         unset($t);
-        return ['trades' => $trades, 'skips' => $skips, 'minutes' => count(array_filter($lines, fn($line) => !empty($line['idx']))), 'unresolved' => (int)($engine->position() !== null), 'missing_quotes' => $access->missingQuotes, 'candidate_trace' => $trace];
+        return ['trades' => $trades, 'skips' => $skips, 'candidate_rejections' => $rejections,
+            'peak_committed' => round($peakCommitted, 2), 'minutes' => count(array_filter($lines, fn($line) => !empty($line['idx']))),
+            'unresolved' => (int)($engine->position() !== null), 'missing_quotes' => $access->missingQuotes, 'candidate_trace' => $trace];
     }
 
     private static function annotateAfterSession(array $trace, array $lines, int $horizon, int $maxAge): array
