@@ -18,6 +18,8 @@ SOURCE = "kotak-sfeed"
 MAX_TOKENS = 200
 REFRESH_SECONDS = 15
 MAX_QUOTE_AGE = 15
+MAX_CAPTURE_BYTES = 12 * 1024 * 1024
+CAPTURE_FOOTER_BYTES = 1024
 
 
 class Capture:
@@ -28,6 +30,7 @@ class Capture:
         self.pending = bytearray()
         self.written = os.fstat(output.fileno()).st_size
         self.forward = forward
+        self.future_diagnostics = {}
 
     def write(self, line):
         self.pending.extend(line.encode("utf-8"))
@@ -46,7 +49,24 @@ class Capture:
         if not self.pending:
             return
         chunk = gzip.compress(self.pending, compresslevel=3, mtime=0)
-        if self.written + len(chunk) > 12 * 1024 * 1024:
+        if self.written + len(chunk) > MAX_CAPTURE_BYTES - CAPTURE_FOOTER_BYTES:
+            # Unarchived rows may already have reached forward evaluation. A later
+            # runner cannot reconstruct its risk state from the surviving prefix.
+            tail = json.loads(self.pending.rstrip(b"\n").rsplit(b"\n", 1)[-1])
+            marker = (json.dumps({"ts": tail["ts"], "idx": {}, "research_stream": SOURCE,
+                                  "research_capture_incomplete": True,
+                                  "research_future_diagnostics": self.future_diagnostics}) + "\n").encode()
+            footer = gzip.compress(marker, compresslevel=3, mtime=0)
+            self.pending.clear()
+            if self.written + len(footer) <= MAX_CAPTURE_BYTES:
+                self.output.write(footer)
+                self.output.flush()
+                self.written += len(footer)
+            if self.forward is not None:
+                try:
+                    self.forward.write(marker)
+                except ConnectionError:
+                    self.forward = None
             raise RuntimeError("Capture limit reached")
         self.output.write(chunk)
         self.output.flush()
@@ -60,10 +80,22 @@ def number(value):
     return None
 
 
-def normalize(message, received):
+def normalize(message, received, diagnostics=None):
     quote_time = message.last_update_time
     price = number(message.last_traded_price)
-    if not isinstance(quote_time, int) or not 0 <= received - quote_time <= MAX_QUOTE_AGE or not price:
+    reason = None
+    if not isinstance(quote_time, int) or quote_time <= 0:
+        reason = "missing_timestamp"
+    elif quote_time > received:
+        reason = "future_timestamp"
+    elif received - quote_time > MAX_QUOTE_AGE:
+        reason = "stale_timestamp"
+    elif not price:
+        reason = "missing_price"
+    if diagnostics is not None:
+        field = reason or "accepted"
+        diagnostics[field] = diagnostics.get(field, 0) + 1
+    if reason:
         return None
     # The SDK can expose zero for fields the wire feed did not populate.
     quote = {
@@ -284,6 +316,11 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
     with (args.output.open("ab") if compressed else args.output.open("x", encoding="utf-8")) as handle:
         output = Capture(handle, forward) if compressed else handle
         recorder = Recorder(plan["indices"], output, args.strikes_each_side)
+        futures_by_key = {key: name for name, key in recorder.future.items()}
+        market_open = datetime.fromisoformat(plan["day"] + "T09:15:00").replace(tzinfo=IST).timestamp()
+        futures_stats = {name: {"subscribed": 0, "accepted": 0} for name in recorder.future}
+        if compressed:
+            output.future_diagnostics = futures_stats
         ws = SFeedWebSocket(url=url, user=user, auth=auth)
 
         def reset():
@@ -314,7 +351,10 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
                             await ws.unsubscribe_depth([WsToken(*key) for key in sorted(subscribed - wanted)])
                             subscribed &= wanted
                         if wanted - subscribed:
-                            await ws.subscribe_depth([WsToken(*key) for key in sorted(wanted - subscribed)])
+                            added = wanted - subscribed
+                            await ws.subscribe_depth([WsToken(*key) for key in sorted(added)])
+                            for key in added & futures_by_key.keys():
+                                futures_stats[futures_by_key[key]]["subscribed"] += 1
                             subscribed = wanted
                     except NotConnectedError:
                         # Let the SDK reconnect and restore its previous subscriptions.
@@ -330,7 +370,8 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
                         key = (message.exchange_segment, str(message.instrument_token))
                         if key not in recorder.options and key not in recorder.future.values():
                             continue
-                        quote = normalize(message, now)
+                        index = futures_by_key.get(key)
+                        quote = normalize(message, now, futures_stats[index] if index is not None and now >= market_open else None)
                         if quote is not None:
                             if compressed:
                                 recorder.write_control(now, args.plan.parent)
@@ -357,6 +398,9 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if compressed:
+                    if sys.exc_info()[1] is None:
+                        output.write(json.dumps({"ts": int(time.time()), "research_stream": SOURCE, "idx": {},
+                                                 "research_future_diagnostics": futures_stats}) + "\n")
                     output.publish()
 
 

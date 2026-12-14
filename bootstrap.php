@@ -73,6 +73,10 @@ function startLegacyStrategy(array $cfg)
 function validatePaperRuntime(array $cfg): void
 {
     if (($cfg['paper_trade'] ?? null) !== true) throw new RuntimeException('This build is paper-only.');
+    $journal = ($cfg['data_folder'] ?? __DIR__ . '/data') . '/pending_orders.json';
+    if (is_file($journal) && json_decode((string)file_get_contents($journal), true) !== []) {
+        throw new RuntimeException('Unresolved or unreadable order journal. Review the broker records before starting.');
+    }
     if (PHP_SAPI !== 'cli' || PHP_VERSION_ID < 80100) throw new RuntimeException('PHP CLI 8.1 or later is required.');
     foreach (['curl', 'openssl', 'mbstring', 'zlib'] as $extension) {
         if (!extension_loaded($extension)) throw new RuntimeException("Missing PHP extension: {$extension}.");

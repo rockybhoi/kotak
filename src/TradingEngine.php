@@ -77,7 +77,7 @@ class TradingEngine
         return $p ? $p['entry'] * $p['qty'] : 0.0;
     }
 
-    public function onCandleClose(int $ts, ?array $recordedChains = null, ?callable $entryTime = null, ?array $recordedScan = null): void
+    public function onCandleClose(int $ts, ?array $recordedChains = null, ?callable $entryTime = null, ?array $recordedScan = null, ?callable $researchSignal = null): void
     {
         $mode = $this->cfg['replay_strategy'] ?? 'baseline';
         $research = $mode !== 'baseline';
@@ -196,6 +196,13 @@ class TradingEngine
             });
         }
         $winner = $eligible ? reset($eligible) : null;
+        if ($researchSignal !== null) {
+            if ($winner !== null) {
+                $winner['invalidation'] = $this->underlyingInvalidation($winner['row'], $winner['F']);
+                $researchSignal($winner);
+            }
+            return;
+        }
         if (!$research && !empty($this->cfg['shadow_affordable_selection'])) {
             $shadow = array_values(array_filter($ranked, fn($item) => $item['passes_checks'] &&
                 $item['review']['size']['qty'] >= $item['candidate']['lot'] &&
@@ -359,6 +366,17 @@ class TradingEngine
         return compact('distance', 'size', 'ev', 'checks', 'reject');
     }
 
+    private function underlyingInvalidation(array $row, float $future): float
+    {
+        $dir = $row['regime']['direction'];
+        $m = $row['m'];
+        $swing = $dir > 0 ? $m['swing_low'] : $m['swing_high'];
+        $move = $m['atr'] * sqrt($this->cfg['eng_expected_hold_min']) * $this->cfg['eng_move_mult'];
+        $distance = $swing === null ? null : ($future - $swing) * $dir;
+        return $distance !== null && $distance > 0 && $distance <= 1.5 * $move
+            ? $swing - $dir * 0.1 * $m['atr'] : $future - $dir * $move;
+    }
+
     private function execute(array $top, array $best, array $size, float $slDist, array $ev, array $chain, array $checks, float $F, int $ts): ?string
     {
         $seg = $this->md->idx[$top['index']]['segment'];
@@ -378,12 +396,10 @@ class TradingEngine
         $sl = roundToTick(max($tick, $entry - $slDist), $tick);
         $dir = $top['regime']['direction'];
         $m = $top['m'];
-        $sw = $dir > 0 ? $m['swing_low'] : $m['swing_high'];
         $M = $m['atr'] * sqrt($this->cfg['eng_expected_hold_min']) * $this->cfg['eng_move_mult'];
-        $inval = $F - $dir * $M;
-        if ($sw !== null && ($F - $sw) * $dir > 0 && ($F - $sw) * $dir <= 1.5 * $M) $inval = $sw - $dir * 0.1 * $m['atr'];
+        $inval = $this->underlyingInvalidation($top, $F);
 
-        $st = $this->exec->placeStop($best, $qty, $sl, $seg);
+        $st = $this->exec->placeStop($best, $qty, $sl, $seg, $fill['journal_key'] ?? null);
         $pos = [
             'index' => $top['index'], 'symbol' => $best['symbol'], 'token' => $best['token'], 'strike' => $best['strike'], 'type' => $best['type'],
             'tick' => $tick, 'expiry' => $best['expiry'], 'lot' => $best['lot'], 'qty' => $qty, 'entry' => $entry, 'sl' => $sl, 'sl0' => $sl, 'risk_unit' => $slDist,
@@ -393,6 +409,8 @@ class TradingEngine
             'sl_order_id' => $st['order_id'] ?? null, 'regime' => $top['regime']['regime'], 'confidence' => $ev['confidence'], 'fill_estimated' => !empty($fill['estimated']),
         ];
         $this->risk->onEntry($pos);
+        $this->exec->acknowledgePersisted($fill);
+        if ($st['ok']) $this->exec->acknowledgePersisted($st);
         $this->log->decision('entry', [
             'WHY_TRADE' => $top['regime']['regime'] . ' / ' . $top['reasons'][0], 'WHY_THIS_INDEX' => $top['index'] . ' score ' . round($top['score'], 3) . ' (best of ' . count($this->names) . ')',
             'WHY_THIS_STRIKE' => $best['symbol'] . ' delta ' . round($best['greeks']['delta'], 2) . ' iv ' . round($best['greeks']['iv'] * 100, 1) . '% theta/min ' . round($best['greeks']['theta_min'], 3) . ' exp_net ' . round($best['exp']['net'], 2) . ($best['expiry_day'] ? ' [expiry day]' : ''),

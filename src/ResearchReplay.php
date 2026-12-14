@@ -24,6 +24,7 @@ class ResearchReplay
         $forwardFile = $cfg['data_folder'] . "/research-forward-$day.json.final";
         $forward = is_file($forwardFile) ? json_decode((string)file_get_contents($forwardFile), true) : null;
         $report['coverage']['forward_rows'] = (int)($forward['coverage']['stream_rows'] ?? 0);
+        $report['forward_unified'] = $forward['profiles']['combined_new'] ?? null;
         $scans = BacktestingEngine::withRecordedScans($baseline, $cfg['log_folder'] . "/decisions_$day.jsonl", $day);
         foreach (['affordable', 'price', 'oi', 'premium', 'combined', 'allocation'] as $profile) {
             $result = BacktestingEngine::runDay(self::comparisonConfig($cfg, $profile), $scans);
@@ -55,11 +56,32 @@ class ResearchReplay
             $lines[] = 'Fresh WebSocket futures observations: ' . implode(', ', array_map(
                 fn($index) => $index . ' ' . $counts[$index], array_keys($counts)));
         }
+        if (!empty($coverage['stream_capture_incomplete'])) $lines[] = 'WebSocket archive incomplete | further experimental entries blocked';
+        if (array_key_exists('forward_unified', $report)) {
+            $forward = $report['forward_unified'];
+            if ($forward === null) {
+                $lines[] = 'Unified forward paper report unavailable';
+            } else {
+                $m = $forward['metrics'];
+                $attribution = array_count_values(array_column($forward['trades'], 'profile'));
+                $lines[] = sprintf('Unified forward paper | net %.2f | return %.2f%% | DD %.2f | peak committed %.2f / %.2f | n %d | duplicates %d',
+                    $m['total_net'] ?? 0, ($m['total_net'] ?? 0) * 100 / $forward['capital'], $m['max_drawdown'] ?? 0,
+                    $forward['peak_committed'], $forward['capital'], $m['n'],
+                    $forward['rejections']['duplicate same-contract signal'] ?? 0);
+                $lines[] = isset($forward['brokerage'])
+                    ? sprintf('Modeled brokerage %.2f | taxes and other fees %.2f', $forward['brokerage'], $forward['other_charges'])
+                    : sprintf('Modeled charges %.2f', $m['charges'] ?? 0);
+                if ($attribution) $lines[] = 'Forward fills by strategy ' . implode(', ', array_map(
+                    fn($name) => $name . ' ' . $attribution[$name], array_keys($attribution)));
+            }
+            $lines[] = 'Archive replays use separate virtual ledgers';
+        }
         foreach (($report['profiles'] + ($report['existing_replay'] ?? [])) as $name => $profile) {
             $m = $profile['metrics'];
             $top = array_key_first($profile['rejections']);
             $lines[] = sprintf('%s | net %.2f | fees %.2f | DD %.2f | n %d | unresolved %d | missing %d%s%s',
-                $name, $m['total_net'] ?? 0, $m['charges'] ?? 0, $m['max_drawdown'] ?? 0, $m['n'],
+                $name === 'combined_new' ? 'Unified archive replay' : $name,
+                $m['total_net'] ?? 0, $m['charges'] ?? 0, $m['max_drawdown'] ?? 0, $m['n'],
                 $profile['unresolved'] ? 1 : 0, $profile['missing_execution_observations'],
                 isset($profile['signals']) ? ' | offers ' . $profile['signals'] : '',
                 $top === null ? '' : " | $top (" . $profile['rejections'][$top] . ')');
@@ -109,6 +131,23 @@ class ResearchReplay
         }
     }
 
+    public static function priorWarmups(string $path): array
+    {
+        $file = is_file($path) ? fopen($path, 'rb') : false;
+        if ($file === false) return [];
+        $warmups = [];
+        try {
+            while (($line = fgets($file)) !== false) {
+                if (!str_contains($line, '"prior_session":true')) continue;
+                $row = json_decode($line, true);
+                if (is_int($row['ts'] ?? null) && !empty($row['warmup']['prior_session'])) $warmups[] = $row;
+            }
+        } finally {
+            fclose($file);
+        }
+        return $warmups;
+    }
+
     public static function runDay(array $cfg, iterable $lines, ?callable $progress = null): array
     {
         $cfg['research_quote_age_sec'] ??= min(15, $cfg['quote_max_age_sec']);
@@ -124,12 +163,28 @@ class ResearchReplay
             'eng_max_trades_session' => null]);
         $portfolios['combined_new'] = new ResearchPortfolio($combined);
         $pnl = new PnLCalculator($cfg, false);
+        $indices = array_unique([...$cfg['eng_indices'], ...$cfg['research_additional_indices']]);
+        $legacyMd = new MarketDataService($cfg);
+        foreach ($indices as $index) $legacyMd->register($index, $cfg['eng_index_segment'][$index] ?? 'nse_fo');
+        $legacyAccess = new ReplayMarketAccess($cfg['eng_index_segment'], $cfg['research_quote_age_sec']);
+        $legacy = [];
+        foreach (['baseline', 'affordable', 'allocation', 'premium'] as $name) {
+            $policy = self::comparisonConfig($cfg, $name);
+            $policy['eng_premium_budget'] = $cfg['eng_premium_budget'];
+            $policy['eng_require_book_fill'] = true;
+            $logger = new TradingLogger($policy, 'unified-research', true);
+            $risk = new RiskManagementEngine($policy, $pnl);
+            $legacy[$name] = [$policy, new TradingEngine($policy, $legacyMd, $legacyAccess,
+                new OrderExecutionService($policy, null, $logger), $risk, $pnl, $logger, $indices)];
+        }
         $bars = $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = $previousClose = [];
         $indexOi = $contractOi = $prior = [];
         $streamFutures = array_fill_keys([...$cfg['eng_indices'], ...$cfg['research_additional_indices']], 0);
+        $streamDiagnostics = [];
         $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
         $dates = [];
         $paused = false;
+        $captureIncomplete = false;
         $nextProgress = 0;
         foreach ($lines as $row) {
             $ts = $row['ts'];
@@ -141,10 +196,19 @@ class ResearchReplay
             if (!empty($row['warmup']['prior_session'])) {
                 $warmup = $row['warmup'];
                 $prior[$warmup['index']] = MarketDataService::priorSessionTail($cfg, $warmup['candles'] ?? [], $ts);
+                if ($legacyMd->has($warmup['index'])) $legacyMd->idx[$warmup['index']]['prior_candles'] = $prior[$warmup['index']];
                 continue;
             }
             $stream = ($row['research_stream'] ?? null) === 'kotak-sfeed';
             if ($stream && $row['idx']) $streamRows++;
+            if ($stream && is_array($row['research_future_diagnostics'] ?? null)) {
+                $streamDiagnostics[] = ['ts' => $ts, 'indices' => $row['research_future_diagnostics']];
+            }
+            if ($stream && !empty($row['research_capture_incomplete'])) {
+                $captureIncomplete = true;
+                foreach ($portfolios as $portfolio) $portfolio->feedReset();
+                continue;
+            }
             if ($stream && array_key_exists('research_paused', $row)) {
                 $paused = $row['research_paused'] === true;
                 if ($paused) {
@@ -162,6 +226,7 @@ class ResearchReplay
                 continue;
             }
             $changed = [];
+            $closed = false;
             $open = strtotime(date('Y-m-d', $ts) . ' ' . ResearchSignals::OPEN);
             foreach ($row['idx'] as $index => $market) {
                 if (!in_array($index, [...$cfg['eng_indices'], ...$cfg['research_additional_indices']], true)) continue;
@@ -171,6 +236,9 @@ class ResearchReplay
                     (!isset($bars[$index]) || $bar['t'] > array_key_last($bars[$index]))) {
                     $bars[$index][$bar['t']] = $bar + ['v' => null];
                     $changed[$index] = true;
+                    $closed = true;
+                    $legacyMd->ingestCandle($index, $bars[$index][$bar['t']], $previousClose[$index] ?? null);
+                    $legacyMd->setPrevDayLevels($index, $market['pdh'] ?? null, $market['pdl'] ?? null);
                 }
                 $future = $market['fq'] ?? [];
                 if (QuoteParser::fresh($future, $ts, $cfg['research_quote_age_sec']) &&
@@ -214,8 +282,55 @@ class ResearchReplay
                 $nextProgress = $ts + 5;
                 $progress($ts, $streamRows, $portfolios);
             }
-            if ($paused) continue;
-            $best = $groups = [];
+            if ($paused || $captureIncomplete) continue;
+            $best = $candidates = [];
+            if ($closed) {
+                $markets = [];
+                $legacyReferences = [];
+                foreach ($indices as $index) {
+                    $legacyMd->idx[$index]['quote_ts'] = $underlying[$index]['quote_ts'] ?? null;
+                    $legacyMd->idx[$index]['ltp'] = $underlying[$index]['ltp'] ?? null;
+                    $legacyMd->idx[$index]['future_samples'] = $indexOi[$index] ?? [];
+                    $markets[$index] = ['ch' => array_values($chains[$index] ?? [])];
+                }
+                $legacyAccess->setSnapshot(['idx' => $markets]);
+                foreach ($legacy as $profile => [$policy, $engine]) {
+                    $engine->onCandleClose($ts, researchSignal: function (array $winner) use (
+                        &$candidates, &$legacyReferences, $profile, $policy, $ts, $legacyAccess, $chains, $cfg, $portfolios
+                    ): void {
+                        $c = $winner['candidate'];
+                        $row = $winner['row'];
+                        if (!$c['spread_known'] || !$c['tick'] || $c['lot'] <= 0 ||
+                            min($c['bid_qty'], $c['ask_qty']) < $c['lot'] || $c['quote_ts'] === null || $c['quote_ts'] > $ts) return;
+                        $index = $row['index'];
+                        $key = $index . '|' . $c['token'];
+                        $contract = $chains[$index][$key];
+                        $reference = $legacyReferences[$key] ??= ResearchPricing::reference($chains[$index], $contract, $ts,
+                            $cfg['eng_risk_free_rate'], $cfg['research_quote_age_sec'], $cfg['research_pair_skew_sec']) ?: false;
+                        if ($reference === false) {
+                            $portfolios['combined_new']->reject('no valid synchronized expiry-specific pricing reference');
+                            return;
+                        }
+                        $g = $reference['greeks'];
+                        $exp = $c['exp'];
+                        $move = $exp['move'];
+                        $gain = min($exp['gain'] - $exp['decay'], abs($g['delta']) * $move
+                            + 0.5 * $g['gamma'] * $move ** 2 - max(0, $g['theta_min']) * $exp['hold_min']);
+                        if ($gain < $policy['eng_min_edge_multiple'] * $exp['friction'] ||
+                            $gain - $exp['friction'] < $policy['eng_min_rr'] * $winner['review']['distance']) {
+                            $portfolios['combined_new']->reject('modeled edge below trading costs threshold');
+                            return;
+                        }
+                        $candidates[] = ['key' => $key, 'index' => $index, 'symbol' => $c['symbol'],
+                            'strike' => $c['strike'], 'expiry' => $c['expiry'], 'lot' => $c['lot'], 'tick' => $c['tick'],
+                            'dir' => $row['regime']['direction'], 'profile' => $profile, 'exchange' => $legacyAccess->exchange($index),
+                            'policy' => $policy, 'quote_ts' => $c['quote_ts'], 'limit' => $c['ask'] * (1 + $policy['eng_entry_limit_buffer']),
+                            'gain' => $gain, 'invalidation' => $winner['invalidation'],
+                            'delta' => $c['greeks']['delta'], 'atr_u' => $row['m']['atr'],
+                            'score' => $winner['review']['ev']['confidence'] * ($gain - $exp['friction']) / $winner['review']['distance']];
+                    });
+                }
+            }
             foreach ($changed as $index => $_) {
                 $scanInterval = $stream ? 5 : 60;
                 if ($ts - ($lastScan[$index] ?? 0) < $scanInterval) continue;
@@ -282,24 +397,21 @@ class ResearchReplay
                             PositionSizingEngine::stopDistance($policy, $q['ask'], $g['delta'], $setup['atr']);
                         $score = $setup['score'] * ($gain - $friction) / $riskUnit;
                         $candidate = ['key' => $key, 'index' => $index, 'symbol' => $contract['s'], 'expiry' => $contract['e'],
-                            'lot' => $contract['l'], 'tick' => $contract['tick'], 'dir' => $dir, 'profile' => $profile,
+                            'strike' => $contract['k'], 'lot' => $contract['l'], 'tick' => $contract['tick'], 'dir' => $dir, 'profile' => $profile,
                             'exchange' => $exchange, 'policy' => $policy, 'quote_ts' => $q['quote_ts'],
                             'limit' => $q['ask'] * (1 + $cfg['eng_entry_limit_buffer']), 'gain' => $gain,
                             'invalidation' => $setup['invalidation'], 'delta' => $g['delta'], 'atr_u' => $setup['atr'], 'score' => $score];
-                        $group = $index . '|' . $dir;
-                        if ($score > ($groups[$group]['score'] ?? 0)) $groups[$group] = $candidate;
                         if ($score > ($best[$profile]['score'] ?? 0)) $best[$profile] = $candidate;
+                        $candidates[] = $candidate;
                     }
                 }
             }
             foreach ($best as $profile => $candidate) $portfolios[$profile]->offer($candidate, $ts);
-            if ($groups) {
-                usort($groups, fn($a, $b) => ($b['score'] <=> $a['score']) ?: strcmp($a['key'], $b['key']));
-                $portfolios['combined_new']->offer($groups[0], $ts);
-            }
+            $portfolios['combined_new']->offerRanked($candidates, $ts);
         }
         return ['coverage' => ['rows' => $rows, 'chain_rows' => $chainRows,
-            'stream_rows' => $streamRows, 'stream_futures_by_index' => $streamFutures, 'repeated_quotes' => $duplicates],
+            'stream_rows' => $streamRows, 'stream_futures_by_index' => $streamFutures, 'repeated_quotes' => $duplicates,
+            'stream_capture_incomplete' => $captureIncomplete, 'stream_future_diagnostics' => $streamDiagnostics],
             'profiles' => array_map(fn($portfolio) => $portfolio->report(), $portfolios)];
     }
 }

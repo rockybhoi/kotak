@@ -163,6 +163,14 @@ if ($fallback !== null) {
         }
         $fixtureExec = new OrderExecutionService($fixtureCfg, null, $fixtureLog);
         $fixtureEngine = new TradingEngine($fixtureCfg, $fixtureMd, $fixtureAccess, $fixtureExec, $fixtureRisk, $fixturePnl, $fixtureLog, ['NIFTY', 'SENSEX']);
+        if ($profile === 'affordable') {
+            $signal = null;
+            $fixtureEngine->onCandleClose($signalTs, researchSignal: function (array $candidate) use (&$signal): void {
+                $signal = $candidate;
+            });
+            check('read-only research signal uses existing eligibility and creates no baseline position',
+                ($signal['row']['index'] ?? null) === 'SENSEX' && $fixtureEngine->position() === null);
+        }
         $entryTime = match ($profile) {
             'expired' => fn() => $signalTs + $cfg['quote_max_age_sec'] + 1,
             'shutdown' => fn() => null,

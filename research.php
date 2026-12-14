@@ -23,9 +23,9 @@ if (isset($opt['stream'])) {
             JSON_THROW_ON_ERROR));
     };
     $stream = ResearchReplay::stream($opt['stream']);
-    if ($path !== null && time() < strtotime('today ' . ResearchSignals::OPEN) + 900) {
+    if ($path !== null) {
         $snapshots = $cfg['data_folder'] . '/snapshots/' . date('Y-m-d') . '.jsonl';
-        if (is_file($snapshots)) $stream = ResearchReplay::withPriorWarmup($stream, BacktestingEngine::loadDay($snapshots));
+        $stream = ResearchReplay::withPriorWarmup($stream, ResearchReplay::priorWarmups($snapshots));
     }
     $result = ResearchReplay::runDay($cfg, $stream, $progress);
     if ($path !== null) atomicWrite($path . '.final', json_encode($result, JSON_THROW_ON_ERROR));

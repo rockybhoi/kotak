@@ -23,6 +23,9 @@ class TradeMonitor
         $q = $this->access->optionQuote($name, $pos, $ts);
         if ($q !== null) $this->positionQuote = ['index' => $name, 'token' => $pos['token'], 'q' => $q];
         $und = $md->ltp($name);
+        // Broker-confirmed fills reconcile even when the market-data feed is unavailable.
+        $ss = $this->isLive() ? $this->exec->stopStatus($pos) : null;
+        if ($ss !== null && $ss['filled']) return $this->finish($pos, $ss['avg'], 'broker SL filled', $ts, false);
         if (($this->cfg['eng_require_book_fill'] ?? false) && ($q === null || ($q['bid_qty'] ?? 0) < $pos['qty'] || QuoteParser::spreadPct($q) === null)) return null;
 
         if (($q['bid'] ?? 0) > 0) {
@@ -36,8 +39,6 @@ class TradeMonitor
             return $this->close($pos, $q['ltp'] ?? $pos['entry'], $q['bid'] ?? null, 'kill switch (Telegram)', $ts);
         }
         // Live: broker SL fill/reject reconcile
-        $ss = $this->exec->stopStatus($pos);
-        if ($ss !== null && $ss['filled']) return $this->finish($pos, $ss['avg'], 'broker SL filled', $ts, false);
         if ($ss !== null && !empty($ss['dead'])) {
             $this->log->alert("SL order {$ss['status']} ho gaya! Emergency exit.");
             return $this->close($pos, $q['ltp'] ?? $pos['entry'], $q['bid'] ?? null, 'emergency: SL order dead', $ts);
@@ -63,7 +64,7 @@ class TradeMonitor
                 $this->log->decision('sl_move', ['symbol' => $pos['symbol'], 'old_sl' => $pos['sl'], 'new_sl' => $d['new_sl'], 'ltp' => $ltp, 'why' => $d['reason']], $ts);
                 $pos['sl'] = $d['new_sl'];
             } else {
-                $this->log->info("SL modify fail {$pos['symbol']} -> {$d['new_sl']} (purana SL active)", $ts);
+                $this->log->info("SL modification unconfirmed {$pos['symbol']} -> {$d['new_sl']}", $ts);
             }
         }
         $this->risk->onPositionUpdate($pos);
@@ -79,7 +80,9 @@ class TradeMonitor
     {
         $r = $this->exec->exit($pos, $ref, $bid, $pos['segment'], $ts);
         if (empty($r['ok'])) return null; // exit fail: position state rakhte hain, agle tick par retry / alert already bheja
-        return $this->finish($pos, $r['price'], $reason, $ts, !empty($r['estimated']));
+        $trade = $this->finish($pos, $r['price'], $reason, $ts, !empty($r['estimated']));
+        $this->exec->acknowledgePersisted($r);
+        return $trade;
     }
 
     private function finish(array $pos, float $exitPx, string $reason, int $ts, bool $estimated): array

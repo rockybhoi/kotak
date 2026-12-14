@@ -95,3 +95,18 @@ class SFeedTests(unittest.TestCase):
             second.publish()
             output.seek(0)
             self.assertEqual(gzip.decompress(output.read()).decode().splitlines(), ['{"phase":1}', '{"phase":2}'])
+
+    def test_capture_cap_keeps_a_durable_incomplete_marker(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryFile() as output, patch("sfeed.MAX_CAPTURE_BYTES", 300):
+            capture = Capture(output)
+            capture.write('{"ts":620,"idx":{"NIFTY":{"fq":{"quote_ts":620,"ltp":26000}}}}\n')
+            with self.assertRaisesRegex(RuntimeError, "Capture limit reached"):
+                capture.publish()
+            output.seek(0)
+            archive = output.read()
+            self.assertLessEqual(len(archive), 300)
+            marker = json.loads(gzip.decompress(archive))
+            self.assertTrue(marker["research_capture_incomplete"])
+            self.assertEqual(marker["ts"], 620)

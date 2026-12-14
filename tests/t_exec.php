@@ -49,14 +49,24 @@ $api->script = [['ordSt' => 'complete', 'fldQty' => 65, 'avgPrc' => '101.35']];
 $r = $ex->enter($c, 65, 100.0, 100.5, 'nse_fo', 'k1', 1);
 check('full fill uses broker avg price (101.35)', $r['ok'] && abs($r['price'] - 101.35) < 1e-9 && !$r['estimated']);
 // 2. duplicate guard
-$r = $ex->enter($c, 65, 100.0, 100.5, 'nse_fo', 'k1', 1);
+$repeated = $ex->enter($c, 65, 100.0, 100.5, 'nse_fo', 'k1', 1);
 $p = json_decode(file_get_contents($cfg['data_folder'] . '/pending_orders.json'), true);
-check('pending cleared after fill (no stale lock)', !isset($p['k1']));
+check('confirmed entry stays journaled through restart until the position is saved',
+    !$repeated['ok'] && count($api->calls) === 1 && ($p['k1']['status'] ?? '') === 'entry filled'
+    && (new OrderExecutionService($cfg, $api, $log))->uncertain);
+check('read-only reconciliation confirms the known broker order and never resubmits',
+    $ex->reviewPendingOrders()['k1']['filled'] === 65 && count($api->calls) === 1);
+$ex->acknowledgePersisted($r);
+check('EOD requires a broker position response and reports broker exposure even when local state is flat',
+    $ex->reconcilePositions(null, null) === 'unverified'
+    && $ex->reconcilePositions([], null) === 'matched'
+    && $ex->reconcilePositions([['exSeg' => 'nse_fo', 'tok' => '9', 'netQty' => '35']], null) === 'position mismatch');
 // 3. partial fill after timeout -> cancel, qty=30
 $api = new FakeApi(); $ex = new OrderExecutionService($cfg, $api, $log);
 $api->script = [['ordSt' => 'open', 'fldQty' => 30, 'avgPrc' => '100.2']];
 $r = $ex->enter($c, 65, 100.0, 100.5, 'nse_fo', 'k2', 2);
 check('partial fill: cancelled remainder, qty=30', $r['ok'] && $r['qty'] === 30 && !empty($r['partial']) && in_array('cancel 101', $api->calls));
+$ex->acknowledgePersisted($r);
 // 4. rejected
 $api = new FakeApi(); $ex = new OrderExecutionService($cfg, $api, $log);
 $api->script = [['ordSt' => 'rejected', 'fldQty' => 0, 'rejRsn' => 'margin']];
@@ -78,18 +88,27 @@ check('unknown status => halt (no blind assumption)', !$r['ok'] && $ex->uncertai
 unlink($cfg['data_folder'] . '/pending_orders.json');
 // 7. SL rejected => placeStop ok=false
 $api = new FakeApi(); $ex = new OrderExecutionService($cfg, $api, $log);
-$api->script = [['ordSt' => 'rejected', 'rejRsn' => 'SL not allowed']];
+$api->script = [['ordSt' => 'rejected', 'fldQty' => 0, 'rejRsn' => 'SL not allowed']];
 $s = $ex->placeStop($c, 65, 90.0, 'nse_fo');
 check('SL rejected detected', !$s['ok']);
-$api->script = [['ordSt' => 'trigger pending']];
+$api->script = [['ordSt' => 'trigger pending', 'fldQty' => 0, 'qty' => 65, 'trgPrc' => '90']];
 $s = $ex->placeStop($c, 65, 90.0, 'nse_fo');
 check('SL placed as SL-limit with trigger', $s['ok'] && strpos(implode('|', $api->calls), 'S SL 65 @85.5 trig90') !== false);
+$ex->acknowledgePersisted($s);
+$api->script = [['ordSt' => 'trigger pending', 'fldQty' => 0, 'qty' => 10, 'trgPrc' => '90']];
+$unknownStop = $ex->placeStop($c, 65, 90.0, 'nse_fo');
+check('mismatched protective quantity is unconfirmed and blocks a blind emergency sell',
+    !$unknownStop['ok'] && $ex->uncertain && !$ex->exit(['symbol' => $c['symbol'], 'qty' => 65], 95, 94.5, 'nse_fo', 8)['ok']
+    && count(array_filter($api->calls, fn($c) => str_starts_with($c, 'place S L '))) === 0);
+unlink($cfg['data_folder'] . '/pending_orders.json');
 // 8. exit race: SL already filled when we try to exit
 $api = new FakeApi(); $ex = new OrderExecutionService($cfg, $api, $log);
 $api->orders['77'] = ['ordSt' => 'complete', 'fldQty' => 65, 'avgPrc' => '88.9', 'nOrdNo' => '77'];
 $pos = ['symbol' => $c['symbol'], 'qty' => 65, 'sl_order_id' => '77', 'sl' => 90.0];
 $r = $ex->exit($pos, 95.0, 94.5, 'nse_fo', 9);
 check('exit: SL filled in race => no extra sell order', $r['ok'] && abs($r['price'] - 88.9) < 1e-9 && count(array_filter($api->calls, fn($x) => strpos($x, 'place S') === 0)) === 0);
+check('confirmed exit is held until its ledger receipt is persisted', (new OrderExecutionService($cfg, $api, $log))->uncertain);
+$ex->acknowledgePersisted($r);
 $stuck = new class extends FakeApi {
     public function cancelOrder($id) { return ['stat' => 'Ok']; }
     public function modifyOrder($id, $s, $q, $t, $o = 'SL-M', $seg = 'nse_cm', $tt = 'S', $pr = '0') { return ['stat' => 'Not_Ok']; }
@@ -107,6 +126,16 @@ $pos = ['symbol' => $c['symbol'], 'qty' => 65, 'sl_order_id' => null, 'sl' => 90
 $r = $ex->exit($pos, 95.0, 94.5, 'nse_fo', 10);
 $sells = array_values(array_filter($api->calls, fn($x) => strpos($x, 'place S') === 0));
 check('exit retry: 1st limit unfilled->cancel->2nd lower limit fills', $r['ok'] && count($sells) === 2 && abs($r['price'] - 93.0) < 1e-9);
+$ex->acknowledgePersisted($r);
+
+$api = new FakeApi();
+$api->orders['77'] = ['ordSt' => 'open', 'fldQty' => 30, 'avgPrc' => '91'];
+$api->script = [['ordSt' => 'complete', 'fldQty' => 35, 'avgPrc' => '89']];
+$ex = new OrderExecutionService($cfg, $api, $log);
+$r = $ex->exit(array_replace($pos, ['sl_order_id' => '77']), 95, 94.5, 'nse_fo', 11);
+check('confirmed stop partial fill exits only the remaining 35 units',
+    $r['ok'] && $r['price'] === 89.92 && count(array_filter($api->calls, fn($c) => str_starts_with($c, 'place S L 35 '))) === 1);
+$ex->acknowledgePersisted($r);
 
 // 10. TradeMonitor live: broker SL fill => trade closed with broker-fill source + P&L + risk state
 $api = new FakeApi(); $ex = new OrderExecutionService($cfg, $api, $log);

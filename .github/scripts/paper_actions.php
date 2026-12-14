@@ -54,7 +54,7 @@ function paperActionsFiles(string $day): array
 {
     if (!preg_match('/^\d{4}-\d{2}-\d{2}$/D', $day)) throw new RuntimeException('Invalid checkpoint date.');
     return [
-        'data/engine_state.json', 'data/md_state.json', 'data/levels.json', 'data/KILL', 'data/PAUSE',
+        'data/engine_state.json', 'data/pending_orders.json', 'data/md_state.json', 'data/levels.json', 'data/KILL', 'data/PAUSE',
         'data/telegram_offset', 'data/cloud_shutdown', 'data/health.json',
         "data/snapshots/{$day}.jsonl",
         "logs/daily_ledger_{$day}.json", "logs/engine_{$day}.log", "logs/console_{$day}.log", "logs/decisions_{$day}.jsonl",

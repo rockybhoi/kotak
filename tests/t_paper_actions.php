@@ -72,6 +72,8 @@ file_put_contents("$root/source/secrets.php", 'unused sensitive source');
 file_put_contents("$root/source/data/session_example.json", 'fake session secret');
 file_put_contents("$root/source/data/KILL", 'enabled');
 file_put_contents("$root/source/data/engine_state.json", '{"position":{"qty":65}}');
+$orderJournal = '{"test-order":{"status":"sending","qty":65}}';
+file_put_contents("$root/source/data/pending_orders.json", $orderJournal);
 file_put_contents("$root/source/data/health.json", '{"pid":10}');
 file_put_contents("$root/source/data/snapshots/{$day}.jsonl", "sample quote\n");
 file_put_contents("$root/source/logs/daily_ledger_{$day}.json", '{"net_pnl":42}');
@@ -105,6 +107,10 @@ checkCloud('optional research report round-trips in the encrypted checkpoint',
     file_get_contents("$root/restore/logs/research_{$day}.json") === $research);
 checkCloud('research capture round-trips for the next phase',
     file_get_contents("$root/restore/data/research_{$day}.jsonl.gz") === $stream);
+checkCloud('unresolved order journal is encrypted and restored for operator reconciliation',
+    !str_contains((string)file_get_contents($box), 'test-order')
+    && file_get_contents("$root/restore/data/pending_orders.json") === $orderJournal
+    && cloudRejects(fn() => validatePaperRuntime(array_replace($cfg, ['data_folder' => "$root/restore/data"]))));
 paperActionsPack($box, $state, $day, 1, "$root/source");
 checkCloud('failed morning without terminal proof cannot recover',
     cloudRejects(fn() => paperActionsRestore($box, $state, "$root/incomplete", $day, '400'))

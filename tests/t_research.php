@@ -115,6 +115,10 @@ $before = ['ts' => $open - 1, 'idx' => []];
 $after = ['ts' => $open + 1, 'idx' => []];
 researchCheck('forward research receives prior warm-up in receipt order',
     iterator_to_array(ResearchReplay::withPriorWarmup([$before, $after], [$row]), false) === [$before, $row, $after]);
+$warmupFile = $cfg['data_folder'] . '/warmup-snapshots.jsonl';
+file_put_contents($warmupFile, json_encode($before) . "\n" . json_encode($row) . "\n" . json_encode($after) . "\n");
+researchCheck('forward restart recovers the original warm-up rows without loading market snapshots',
+    ResearchReplay::priorWarmups($warmupFile) === [$row]);
 
 $policy = ResearchSignals::policy($cfg, 'scalping');
 $candidate = ['key' => 'SENSEX|1', 'index' => 'SENSEX', 'symbol' => 'TEST', 'profile' => 'scalping', 'lot' => 20, 'tick' => 0.05,
@@ -122,6 +126,24 @@ $candidate = ['key' => 'SENSEX|1', 'index' => 'SENSEX', 'symbol' => 'TEST', 'pro
     'atr_u' => 50, 'delta' => 0.5, 'gain' => 35, 'invalidation' => 84400, 'limit' => 31, 'quote_ts' => $ts];
 $virtual = new ResearchPortfolio($policy);
 $isolated = new ResearchPortfolio($policy);
+$sparse = new ResearchPortfolio($policy);
+$sparse->offer($candidate, $ts);
+$late = $ts + $cfg['eng_fill_timeout_sec'] + 1;
+$sparse->observe(['SENSEX|1' => $q(29.9, 30, $late)], ['SENSEX' => ['quote_ts' => $late, 'ltp' => 84500]], $late);
+researchCheck('an executable quote after the deadline cannot retroactively fill a pending entry',
+    $sparse->watchKey() === null && $sparse->report()['reserved_cash'] == 0
+    && ($sparse->report()['rejections']['no timely fill at displayed price'] ?? 0) === 1);
+$unified = new ResearchPortfolio($policy);
+$tooExpensive = array_replace($candidate, ['key' => 'SENSEX|2', 'limit' => 2000, 'score' => 4]);
+$sameSignal = array_replace($candidate, ['profile' => 'premium', 'score' => 1]);
+$unified->offerRanked([$sameSignal, $tooExpensive, $candidate + ['score' => 2]], $ts);
+$unified->offerRanked([array_replace($candidate, ['key' => 'NIFTY|3', 'score' => 3])], $ts);
+$unifiedReport = $unified->report();
+researchCheck('unified rejects duplicate contracts, falls back after failed sizing and reserves one position',
+    $unified->watchKey() === $candidate['key'] && $unifiedReport['reserved_cash'] < $cfg['total_capital'] &&
+    ($unifiedReport['rejections']['duplicate same-contract signal'] ?? 0) === 1 &&
+    ($unifiedReport['rejections']['portfolio already reserved or in position'] ?? 0) === 1 &&
+    $unifiedReport['signals'] === 2);
 $virtual->offer($candidate, $ts);
 researchCheck('pending entry reserves premium and modeled fees exactly once',
     $virtual->report()['reserved_cash'] > 620 && $virtual->report()['available_capital'] < $cfg['total_capital'] - 620);
