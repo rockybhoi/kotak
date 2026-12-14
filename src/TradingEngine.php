@@ -413,6 +413,7 @@ class TradingEngine
         if ($st['ok']) $this->exec->acknowledgePersisted($st);
         $cost = round($entry * $qty, 2);
         $fees = $this->pnl->charges($cost, $pos['target'] * $qty, $pos['exchange'], 'opt', $ts);
+        $brokerage = 2 * ($this->cfg['charges']['brokerage_opt'] ?? $this->cfg['charges']['brokerage_flat']);
         $this->log->decision('entry', [
             'WHY_TRADE' => $top['regime']['regime'] . ' / ' . $top['reasons'][0], 'WHY_THIS_INDEX' => $top['index'] . ' score ' . round($top['score'], 3) . ' (best of ' . count($this->names) . ')',
             'WHY_THIS_STRIKE' => $best['symbol'] . ' delta ' . round($best['greeks']['delta'], 2) . ' iv ' . round($best['greeks']['iv'] * 100, 1) . '% theta/min ' . round($best['greeks']['theta_min'], 3) . ' exp_net ' . round($best['exp']['net'], 2) . ($best['expiry_day'] ? ' [expiry day]' : ''),
@@ -423,7 +424,8 @@ class TradingEngine
         ], $ts);
         $available = round($this->pnl->availablePaperCapital($ts, $cost + $fees), 2);
         $this->log->notify("🚀 <b>BASELINE ENTRY</b> {$top['index']} {$best['symbol']}\n" . Telegram::esc($top['regime']['regime'] . ' / ' . $top['reasons'][0])
-            . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nPremium INR {$cost} | Fees at target INR {$fees} | Available INR {$available}"
+            . "\nBuy {$qty} @ {$entry} | SL {$sl} | Target {$pos['target']}\nPremium INR {$cost} | Available INR {$available}"
+            . sprintf("\nEstimated fees at target INR %.2f | brokerage %.2f | statutory and exchange %.2f", $fees, $brokerage, $fees - $brokerage)
             . sprintf("\nPaper committed INR %.2f | Daily risk remaining INR %.2f", $cost + $fees,
                 max(0, $this->pnl->remainingDailyRisk($ts) - $size['risk_rs']))
             . "\nModeled risk INR {$size['risk_rs']} | Signal score {$ev['confidence']} (uncalibrated)", false);

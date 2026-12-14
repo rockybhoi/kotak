@@ -94,13 +94,17 @@ class TradeMonitor
         $this->risk->onExit($res['net'], $ts);
         $trade = $pos + ['exit' => $exitPx, 'exit_ts' => $ts, 'reason' => $reason] + $res;
         $available = $this->pnl->availablePaperCapital($ts);
+        $brokerage = 2 * ($this->cfg['charges']['brokerage_opt'] ?? $this->cfg['charges']['brokerage_flat']);
         $this->log->decision('exit', [
             'WHY_EXIT' => $reason, 'symbol' => $pos['symbol'], 'index' => $pos['index'], 'regime' => $pos['regime'], 'confidence' => $pos['confidence'],
             'entry' => $pos['entry'], 'exit' => $exitPx, 'qty' => $pos['qty'], 'gross' => $res['gross'], 'charges' => $res['charges'], 'net' => $res['net'],
             'pnl_source' => !$this->isLive() ? 'paper-fill' : ($estimated ? 'estimated' : 'broker-fill'), 'hold_min' => round(($ts - $pos['entry_ts']) / 60, 1),
         ], $ts);
         $icon = $res['net'] >= 0 ? '✅' : '🔻';
-        $this->log->notify("{$icon} <b>EXIT</b> {$pos['index']} {$pos['symbol']}\nReason: " . Telegram::esc($reason) . "\n{$pos['entry']} → {$exitPx} x{$pos['qty']}\nGross ₹{$res['gross']} | Charges ₹{$res['charges']} | <b>Net ₹{$res['net']}</b>\nAvailable capital INR {$available}", false);
+        $this->log->notify("{$icon} <b>EXIT</b> {$pos['index']} {$pos['symbol']}\nReason: " . Telegram::esc($reason)
+            . "\n{$pos['entry']} → {$exitPx} x{$pos['qty']}\nGross ₹{$res['gross']} | Charges ₹{$res['charges']} | <b>Net ₹{$res['net']}</b>"
+            . sprintf("\nModeled brokerage INR %.2f | statutory and exchange INR %.2f\nAvailable capital INR %.2f | daily risk remaining INR %.2f",
+                $brokerage, $res['charges'] - $brokerage, $available, $this->pnl->remainingDailyRisk($ts)), false);
         return $trade;
     }
 }
