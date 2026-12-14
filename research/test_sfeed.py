@@ -1,11 +1,16 @@
+import asyncio
 import gzip
 import io
 import json
+import hashlib
+import random
 import unittest
 import tempfile
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
-from sfeed import Capture, MAX_TOKENS, Recorder, normalize
+from sfeed import Capture, MAX_TOKENS, Recorder, capture, normalize
 
 
 class SFeedTests(unittest.TestCase):
@@ -77,6 +82,64 @@ class SFeedTests(unittest.TestCase):
         self.assertIn(("bse_fo", "85800-CE"), widened)
         self.assertLessEqual(len(widened), MAX_TOKENS)
 
+    def test_forward_pin_subscribes_before_normal_refresh_and_retries_disconnect(self):
+        class Offline(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = SimpleNamespace(output=root / "capture.jsonl", strikes_each_side=2,
+                                   pins=None, forward_report=root / "forward.json", stop_file=root / "stop")
+            subscriptions = []
+            messages = asyncio.Queue()
+            now = int(time.time())
+            plan = {"day": "2026-12-14", "indices": {"SENSEX": {"segment": "bse_fo", "future": "1",
+                    "options": [{"tk": "128", "e": now + 60, "s": "TEST-PIN"}]}}}
+
+            class Socket:
+                def __init__(self, **kwargs):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    pass
+
+                async def __aiter__(self):
+                    while True:
+                        yield await messages.get()
+
+                async def subscribe_depth(self, keys):
+                    subscriptions.append(keys)
+                    if len(subscriptions) == 1:
+                        signal_at = time.time()
+                        args.forward_report.write_text(json.dumps({"as_of": now, "watch": ["SENSEX|128"],
+                            "published_at": time.time(), "pending": {"key": "SENSEX|128", "signal_ts": now,
+                            "signal_at": signal_at, "quote_ts": now - 1, "symbol": "TEST-PIN"}}), encoding="utf-8")
+                    elif len(subscriptions) == 2:
+                        raise Offline
+                    else:
+                        messages.put_nowait(SimpleNamespace(exchange_segment="bse_fo", instrument_token=128,
+                            last_update_time=int(time.time()), last_traded_price=10, open_interest=100,
+                            volume_traded_today=50, close_price=9, buy=[], sell=[]))
+                        args.stop_file.touch()
+
+                async def unsubscribe_depth(self, keys):
+                    raise AssertionError("Adding a pin must preserve the subscribed future")
+
+            asyncio.run(capture(args, plan, False, None, None, None, None, time.time() + 4,
+                                SimpleNamespace, Socket, lambda *key: key, Offline))
+            self.assertEqual(subscriptions, [[self.future], [("bse_fo", "128")], [("bse_fo", "128")]])
+            records = [json.loads(line) for line in args.output.read_text(encoding="utf-8").splitlines()]
+            stages = {row["research_pending_quote"]["stage"]: row["research_pending_quote"]
+                      for row in records if "research_pending_quote" in row}
+            submitted, fresh = stages["subscription_sent"], stages["fresh_quote"]
+            self.assertLess(submitted["at"] - submitted["published_at"], 3)
+            self.assertLess(fresh["at"] - submitted["at"], 1)
+            print(f"Mock pending pin: publish to send {submitted['at'] - submitted['published_at']:.3f}s, "
+                  f"send to fresh quote {fresh['at'] - submitted['at']:.3f}s (one forced disconnect)")
+
     def test_duplicate_and_older_rows_are_ignored(self):
         self.recorder.update(self.future, self.quote(620, oi=50), 620)
         self.recorder.update(self.future, self.quote(620, oi=50), 621)
@@ -95,6 +158,60 @@ class SFeedTests(unittest.TestCase):
             second.publish()
             output.seek(0)
             self.assertEqual(gzip.decompress(output.read()).decode().splitlines(), ['{"phase":1}', '{"phase":2}'])
+
+    def test_full_session_capture_exceeds_previous_limit_and_preserves_order_and_depth(self):
+        rng = random.Random(42)
+        expected = hashlib.sha256()
+        opened, handover, closed = 1797306300, 1797316380, 1797328800
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.gz"
+            for start, end in ((opened, handover), (handover, closed + 1)):
+                with path.open("ab") as handle:
+                    recorder = Capture(handle)
+                    for ts in range(start, end):
+                        for token in range(10):
+                            book = {side: [{"price": rng.randrange(1000, 15000) / 100,
+                                            "qty": rng.randrange(1, 1000) * 20} for _ in range(5)]
+                                    for side in ("bid_depth", "ask_depth")}
+                            quote = dict(book, quote_ts=ts, bid=100.0, ask=100.1, oi=rng.randrange(1000000),
+                                         ltp=100.05, prev_close=95.0)
+                            row = json.dumps({"ts": ts, "idx": {"SENSEX": {"ch": [{"tk": str(token), "q": quote}]}}}) + "\n"
+                            expected.update(row.encode())
+                            recorder.write(row)
+                    recorder.publish()
+            self.assertGreater(path.stat().st_size, 12 * 1024 * 1024)
+            print(f"Full-session fixture: {10 * (closed - opened + 1):,} rows, {path.stat().st_size:,} compressed bytes")
+            actual = hashlib.sha256()
+            with gzip.open(path, "rb") as handle:
+                for line in handle:
+                    actual.update(line)
+            self.assertEqual(expected.digest(), actual.digest())
+
+    def test_forward_catches_up_and_reads_appended_members_after_eof(self):
+        async def exercise(path):
+            class Pipe:
+                received = bytearray()
+
+                def write(self, chunk):
+                    self.received.extend(chunk)
+
+                async def drain(self):
+                    await asyncio.sleep(0)
+
+            with path.open("ab") as handle:
+                capture_file = Capture(handle)
+                pipe = Pipe()
+                job = asyncio.create_task(capture_file.forward(path, pipe))
+                for line in ('{"phase":1}\n', '{"phase":2}\n'):
+                    await asyncio.sleep(0.01)  # Let the reader reach the current file end.
+                    capture_file.write(line)
+                    capture_file.publish()
+                capture_file.finished.set()
+                await asyncio.wait_for(job, 1)
+                self.assertEqual(bytes(pipe.received).splitlines(), [b'{"phase":1}', b'{"phase":2}'])
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory) / "capture.gz"))
 
     def test_capture_cap_keeps_a_durable_incomplete_marker(self):
         from unittest.mock import patch

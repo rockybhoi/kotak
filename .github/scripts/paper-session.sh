@@ -147,7 +147,7 @@ case "${1:?missing command}" in
     fi
     gh run download "$source_run" --repo "$GITHUB_REPOSITORY" --name "$PAPER_ARCHIVE" --dir "$work/archive"
     "${php_cli[@]}" "$helper" unpack "$work/archive/checkpoint.bin" "$PAPER_ARCHIVE" "$work/plain"
-    tar -C "$work/plain" -czf - data logs | openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+    tar -C "$work/plain" -czf - data logs | openssl cms -encrypt -stream -binary -aes-256-gcm -outform DER \
       -out "$work/export.cms" "$work/recipient.pem"
     ;;
   *)

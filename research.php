@@ -15,10 +15,18 @@ if (isset($opt['capital'])) {
 
 if (isset($opt['stream'])) {
     $path = $opt['forward-report'] ?? null;
-    $progress = $path === null ? null : static function (int $ts, int $rows, array $portfolios) use ($path): void {
+    $lastPending = null;
+    $publishedAt = null;
+    $progress = $path === null ? null : static function (int $ts, int $rows, array $portfolios) use ($path, &$lastPending, &$publishedAt): void {
         if (abs(time() - $ts) > 30) return;
         $watch = array_values(array_unique(array_filter(array_map(fn($p) => $p->watchKey(), $portfolios))));
+        $pending = $portfolios['combined_new']->pendingWatch();
+        if ($pending !== $lastPending) {
+            $lastPending = $pending;
+            $publishedAt = microtime(true);
+        }
         atomicWrite($path, json_encode(['as_of' => $ts, 'stream_rows' => $rows, 'watch' => $watch,
+            'pending' => $pending, 'published_at' => $publishedAt,
             'available_capital' => $portfolios['combined_new']->availableCapital($ts)],
             JSON_THROW_ON_ERROR));
     };

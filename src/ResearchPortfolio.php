@@ -11,6 +11,7 @@ class ResearchPortfolio
     private int $missing = 0;
     private int $signals = 0;
     private array $offered = [];
+    private array $expiredEntries = [];
     private float $peakCommitted = 0.0;
 
     public function __construct(private array $cfg)
@@ -33,6 +34,12 @@ class ResearchPortfolio
     public function watchKey(): ?string
     {
         return $this->risk->st['position']['key'] ?? $this->pending['key'] ?? null;
+    }
+
+    public function pendingWatch(): ?array
+    {
+        return $this->pending === null ? null : array_intersect_key($this->pending,
+            array_flip(['key', 'signal_ts', 'signal_at', 'quote_ts', 'symbol']));
     }
 
     public function availableCapital(int $ts): float
@@ -98,7 +105,7 @@ class ResearchPortfolio
         $this->peakCommitted = max($this->peakCommitted, $reserve);
         $candidate['reserved_cash'] = $reserve;
         $candidate['reserved_qty'] = $qty;
-        $this->pending = $candidate + ['signal_ts' => $ts];
+        $this->pending = $candidate + ['signal_ts' => $ts, 'signal_at' => microtime(true)];
         return true;
     }
 
@@ -144,13 +151,24 @@ class ResearchPortfolio
         if ($ts - $candidate['signal_ts'] > $this->cfg['eng_fill_timeout_sec']) {
             $this->pending = null;
             $this->reject('no timely fill at displayed price');
+            $this->expiredEntries[] = ['index' => $candidate['index'], 'symbol' => $candidate['symbol'],
+                'profile' => $candidate['profile'], 'signal_ts' => $candidate['signal_ts'],
+                'deadline_ts' => $candidate['signal_ts'] + $this->cfg['eng_fill_timeout_sec'],
+                'first_check_after_deadline_ts' => $ts,
+                'last_blocker' => $candidate['last_quote_blocker'] ?? 'no newer contract quote within deadline'];
             return;
         }
         $q = $books[$candidate['key']] ?? [];
-        if (!QuoteParser::fresh($q, $ts, $this->cfg['research_quote_age_sec']) || !ResearchPricing::book($q) ||
-            $q['quote_ts'] <= $candidate['quote_ts']) return;
+        if (($q['quote_ts'] ?? 0) <= $candidate['quote_ts']) return;
+        if (!QuoteParser::fresh($q, $ts, $this->cfg['research_quote_age_sec']) || !ResearchPricing::book($q)) {
+            $this->pending['last_quote_blocker'] = 'newer contract quote was stale or lacked a valid book';
+            return;
+        }
         $future = $underlying[$candidate['index']] ?? [];
-        if (!QuoteParser::fresh($future, $ts, $this->cfg['research_quote_age_sec'])) return;
+        if (!QuoteParser::fresh($future, $ts, $this->cfg['research_quote_age_sec'])) {
+            $this->pending['last_quote_blocker'] = 'no fresh underlying with the newer option quote';
+            return;
+        }
         if (($future['ltp'] - $candidate['invalidation']) * $candidate['dir'] <= 0) {
             $this->pending = null;
             $this->reject('underlying invalidated before fill');
@@ -171,7 +189,10 @@ class ResearchPortfolio
         $tick = $c['tick'];
         $slippage = $cfg['eng_paper_slippage_pct'] / 100;
         $entry = ceil(($q['ask'] * (1 + $slippage)) / $tick - 1e-9) * $tick;
-        if ($entry > $c['limit'] || QuoteParser::spreadPct($q) > $cfg['eng_max_spread_pct']) return;
+        if ($entry > $c['limit'] || QuoteParser::spreadPct($q) > $cfg['eng_max_spread_pct']) {
+            $this->pending['last_quote_blocker'] = 'newer book exceeded the limit or maximum spread';
+            return;
+        }
         $cfg['eng_max_lots'] = min($cfg['eng_max_lots'], intdiv($c['reserved_qty'], $c['lot']));
         $c['policy'] = $cfg;
         $size = $this->size($c, $entry, $ts);
@@ -183,7 +204,10 @@ class ResearchPortfolio
             return;
         }
         // A whole-lot order remains pending if displayed quantity cannot fill it.
-        if (min($q['ask_qty'], $q['bid_qty']) < $size['qty']) return;
+        if (min($q['ask_qty'], $q['bid_qty']) < $size['qty']) {
+            $this->pending['last_quote_blocker'] = 'newer book lacked whole-lot depth';
+            return;
+        }
         $riskUnit = $entry - $stop;
         $projectedBid = $q['bid'] + $c['gain'];
         $projectedSale = max($tick, $projectedBid * (1 - $slippage));
@@ -254,6 +278,7 @@ class ResearchPortfolio
             'peak_committed' => round($this->peakCommitted, 2),
             'brokerage' => round($brokerage, 2), 'other_charges' => round(array_sum(array_column($this->trades, 'charges')) - $brokerage, 2),
             'metrics' => BacktestingEngine::metrics($this->trades), 'trades' => $this->trades, 'offers' => $this->offered,
+            'expired_entries' => $this->expiredEntries,
             'missing_execution_observations' => $this->missing,
             'unresolved' => $position === null ? null : array_intersect_key($position,
                 array_flip(['profile', 'symbol', 'entry', 'entry_ts', 'qty', 'risk_rs'])),

@@ -417,12 +417,21 @@ function runPaperSystem(array $opt, array $cfg, ?KotakNeoAPI $api = null): int
     } finally {
         if (is_resource($feed)) {
             @touch($feedStop);
-            for ($attempt = 0; $attempt < 45 && proc_get_status($feed)['running']; $attempt++) usleep(100000);
-            $status = proc_get_status($feed);
+            for ($attempt = 0; $attempt < 250; $attempt++) {
+                $status = proc_get_status($feed);
+                if (!$status['running']) break;
+                usleep(100000);
+            }
             if ($status['running']) proc_terminate($feed);
             proc_close($feed);
             @unlink($feedStop);
-            $execLog->info('Experimental SFeed recorder stopped. Review recorded message coverage.');
+            $capturePath = "$data/research-capture-$day.json";
+            $captureStatus = is_file($capturePath) ? json_decode((string)file_get_contents($capturePath), true) : null;
+            $execLog->decision('research_capture_status', ['archive' => $captureStatus, 'recorder_exit' => $status['exitcode']]);
+            $phaseCapture = $captureStatus['phases'][array_key_last($captureStatus['phases'] ?? [])] ?? [];
+            if (empty($captureStatus['sealed']) || !empty($phaseCapture['incomplete']) || $status['running'] || $status['exitcode'] > 0) {
+                $execLog->alert('Experimental SFeed recording incomplete. Review the encrypted archive and capture status.');
+            }
         }
         $ts = time();
         if ($engine->position() !== null && date('Y-m-d', $ts) === $day && date('H:i:s', $ts) >= '09:15:00' && date('H:i:s', $ts) < '15:30:00' && ($stop || date('H:i:s', $ts) >= $cfg['eng_squareoff_time'])) {

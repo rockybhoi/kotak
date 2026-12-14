@@ -60,6 +60,7 @@ function paperActionsFiles(string $day): array
         "logs/daily_ledger_{$day}.json", "logs/engine_{$day}.log", "logs/console_{$day}.log", "logs/decisions_{$day}.jsonl",
         "logs/research_{$day}.json",
         "data/research-forward-{$day}.json.final",
+        "data/research-capture-{$day}.json",
         "data/research_{$day}.jsonl.gz",
     ];
 }
@@ -71,16 +72,64 @@ function paperActionsKey(): string
     return $key;
 }
 
+const PAPER_RECORDING_BUDGET = 1024 * 1024 * 1024;
+const PAPER_RECORDING_CHUNK = 1024 * 1024;
+
+function paperActionsRecording(string $source, string $target, string $identity, int $size, bool $encrypt): void
+{
+    if ($size < 1 || $size > PAPER_RECORDING_BUDGET || is_link($source) || is_link($target) || (!$encrypt && file_exists($target))) {
+        throw new RuntimeException('Invalid SFeed recording size or path.');
+    }
+    $chunks = (int)ceil($size / PAPER_RECORDING_CHUNK);
+    if (!is_file($source) || filesize($source) !== $size + ($encrypt ? 0 : 28 * $chunks)) {
+        throw new RuntimeException('SFeed recording is missing or has an unexpected length.');
+    }
+    $key = paperActionsKey();
+    $input = fopen($source, 'rb');
+    $temp = $target . '.' . bin2hex(random_bytes(8)) . '.tmp';
+    $output = fopen($temp, 'xb');
+    try {
+        if (!$input || !$output) throw new RuntimeException('Could not open SFeed recording files.');
+        for ($offset = 0; $offset < $size; $offset += PAPER_RECORDING_CHUNK) {
+            $bytes = min(PAPER_RECORDING_CHUNK, $size - $offset) + ($encrypt ? 0 : 28);
+            $part = fread($input, $bytes);
+            if ($part === false || strlen($part) !== $bytes) throw new RuntimeException('SFeed recording read failed.');
+            $aad = "$identity|sfeed|$size|$offset";
+            if ($encrypt) {
+                $iv = random_bytes(12);
+                $tag = '';
+                $cipher = openssl_encrypt($part, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
+                $part = $cipher === false ? false : $iv . $tag . $cipher;
+            } else {
+                $part = openssl_decrypt(substr($part, 28), 'aes-256-gcm', $key, OPENSSL_RAW_DATA,
+                    substr($part, 0, 12), substr($part, 12, 16), $aad);
+            }
+            if ($part === false || fwrite($output, $part) !== strlen($part)) {
+                throw new RuntimeException('SFeed recording authentication or write failed.');
+            }
+        }
+        if (!fflush($output)) throw new RuntimeException('Could not flush SFeed recording.');
+        fclose($output);
+        if (!rename($temp, $target)) throw new RuntimeException('Could not publish SFeed recording.');
+    } finally {
+        if (is_resource($input)) fclose($input);
+        if (is_resource($output)) fclose($output);
+        if (is_file($temp)) unlink($temp);
+    }
+}
+
 function paperActionsPack(string $path, string $identity, string $day, int $exitCode, string $root): void
 {
     $files = [];
     $size = 0;
+    $recording = null;
     foreach (paperActionsFiles($day) as $file) {
         $source = "$root/$file";
         if (!is_file($source)) continue;
         $bytes = filesize($source);
-        if ($file === "data/research_{$day}.jsonl.gz" && $size + $bytes > 64 * 1024 * 1024) {
-            fwrite(STDERR, "Optional SFeed capture omitted to preserve the checkpoint size limit.\n");
+        if ($file === "data/research_{$day}.jsonl.gz") {
+            if ($bytes === false || is_link($source)) throw new RuntimeException('Invalid SFeed recording.');
+            if ($bytes > 0) $recording = $bytes;
             continue;
         }
         $size += $bytes;
@@ -89,12 +138,16 @@ function paperActionsPack(string $path, string $identity, string $day, int $exit
         if ($content === false) throw new RuntimeException('Could not read a checkpoint file.');
         $files[$file] = base64_encode($content);
     }
-    $payload = gzencode(json_encode(['version' => 1, 'identity' => $identity, 'date' => $day, 'exit_code' => $exitCode, 'files' => $files], JSON_THROW_ON_ERROR), 6);
+    $payload = gzencode(json_encode(['version' => 1, 'identity' => $identity, 'date' => $day, 'exit_code' => $exitCode,
+        'files' => $files, 'sfeed_bytes' => $recording], JSON_THROW_ON_ERROR), 6);
     if ($payload === false) throw new RuntimeException('Could not compress the checkpoint.');
     $iv = random_bytes(12);
     $tag = '';
     $cipher = openssl_encrypt($payload, 'aes-256-gcm', paperActionsKey(), OPENSSL_RAW_DATA, $iv, $tag, $identity, 16);
     if ($cipher === false) throw new RuntimeException('Could not encrypt the checkpoint.');
+    if ($recording !== null) {
+        paperActionsRecording("$root/data/research_{$day}.jsonl.gz", dirname($path) . '/sfeed.bin', $identity, $recording, true);
+    }
     atomicWrite($path, $iv . $tag . $cipher);
 }
 
@@ -129,10 +182,18 @@ function paperActionsRestore(string $path, string $identity, string $root, ?stri
             throw new RuntimeException('Afternoon recovery requires a finalized morning checkpoint from this trading day and workflow run.');
         }
     }
+    $recording = $saved['sfeed_bytes'] ?? null;
+    if ($recording !== null && (!is_int($recording) || $recording < 1 || $recording > PAPER_RECORDING_BUDGET ||
+        isset($saved['files']["data/research_{$m[1]}.jsonl.gz"]))) throw new RuntimeException('Invalid SFeed checkpoint metadata.');
+    if ($m[1] === ($today ?? $m[1]) && $recording !== null) {
+        $dir = "$root/data";
+        if (!is_dir($dir) && !mkdir($dir, 0700, true)) throw new RuntimeException('Could not create checkpoint directory.');
+        paperActionsRecording(dirname($path) . '/sfeed.bin', "$dir/research_{$m[1]}.jsonl.gz", $identity, $recording, false);
+    }
     foreach ($saved['files'] as $file => $encoded) {
         if ($today !== null && ($file === 'data/health.json' || ($m[1] !== $today &&
             ((str_starts_with($file, 'logs/') && !str_starts_with($file, 'logs/daily_ledger_')) ||
-            str_starts_with($file, 'data/snapshots/'))))) continue;
+            str_starts_with($file, 'data/snapshots/') || str_starts_with($file, 'data/research'))))) continue;
         $target = "$root/$file";
         if (!is_dir(dirname($target)) && !mkdir(dirname($target), 0700, true)) throw new RuntimeException('Could not create checkpoint directory.');
         if (is_file($target)) throw new RuntimeException('Restore requires an empty destination for checkpoint files.');

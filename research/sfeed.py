@@ -18,28 +18,24 @@ SOURCE = "kotak-sfeed"
 MAX_TOKENS = 200
 REFRESH_SECONDS = 15
 MAX_QUOTE_AGE = 15
-MAX_CAPTURE_BYTES = 12 * 1024 * 1024
-CAPTURE_FOOTER_BYTES = 1024
+MAX_CAPTURE_BYTES = 1024 * 1024 * 1024  # Match the streamed checkpoint disk budget.
+CAPTURE_FOOTER_BYTES = 65536
 
 
 class Capture:
     """Publish complete gzip members so the earlier capture survives a stopped runner."""
 
-    def __init__(self, output, forward=None):
+    def __init__(self, output):
         self.output = output
         self.pending = bytearray()
         self.written = os.fstat(output.fileno()).st_size
-        self.forward = forward
+        self.finished = asyncio.Event()
+        self.updated = asyncio.Event()
         self.future_diagnostics = {}
 
     def write(self, line):
         self.pending.extend(line.encode("utf-8"))
-        if self.forward is not None:
-            try:
-                self.forward.write(line.encode("utf-8"))
-            except ConnectionError:
-                self.forward = None
-        if len(self.pending) >= 65536:
+        if len(self.pending) >= 262144:
             self.publish()
 
     def flush(self):
@@ -50,8 +46,6 @@ class Capture:
             return
         chunk = gzip.compress(self.pending, compresslevel=3, mtime=0)
         if self.written + len(chunk) > MAX_CAPTURE_BYTES - CAPTURE_FOOTER_BYTES:
-            # Unarchived rows may already have reached forward evaluation. A later
-            # runner cannot reconstruct its risk state from the surviving prefix.
             tail = json.loads(self.pending.rstrip(b"\n").rsplit(b"\n", 1)[-1])
             marker = (json.dumps({"ts": tail["ts"], "idx": {}, "research_stream": SOURCE,
                                   "research_capture_incomplete": True,
@@ -62,16 +56,25 @@ class Capture:
                 self.output.write(footer)
                 self.output.flush()
                 self.written += len(footer)
-            if self.forward is not None:
-                try:
-                    self.forward.write(marker)
-                except ConnectionError:
-                    self.forward = None
+            self.updated.set()
             raise RuntimeError("Capture limit reached")
         self.output.write(chunk)
         self.output.flush()
         self.written += len(chunk)
         self.pending.clear()
+        self.updated.set()
+
+    async def forward(self, path, pipe):
+        # Read both the restored prefix and new complete members from disk.
+        with gzip.open(path, "rb") as source:
+            while True:
+                self.updated.clear()
+                while chunk := source.read1(65536):
+                    pipe.write(chunk)
+                    await asyncio.wait_for(pipe.drain(), 5)
+                if self.finished.is_set():
+                    return
+                await self.updated.wait()
 
 
 def number(value):
@@ -128,7 +131,7 @@ class Recorder:
         self.bars = {}
         self.completed = {}
 
-    def write_control(self, received, directory):
+    def write_control(self, received, directory, forward_lagging=False):
         if received == getattr(self, "control_checked", None):
             return
         self.control_checked = received
@@ -140,15 +143,18 @@ class Recorder:
                 stopped = stopped or shutdown.read_text().strip() == datetime.fromtimestamp(received, IST).date().isoformat()
             except OSError:
                 stopped = True
-        control = (paused or stopped, stopped)
+        control = (paused or stopped or forward_lagging, stopped, forward_lagging)
         if control != getattr(self, "control", None):
             self.control = control
             self.output.write(json.dumps({"ts": received, "idx": {}, "research_stream": SOURCE,
-                                          "research_paused": control[0], "research_kill": control[1]}) + "\n")
+                                          "research_paused": control[0], "research_kill": control[1],
+                                          "research_forward_lagging": control[2]}) + "\n")
+
+    def valid_pins(self, pins, now):
+        return {key for key in pins if key in self.options and self.options[key][1]["e"] >= now}
 
     def wanted(self, pins, now, budget=8500):
-        valid_pins = {key for key in pins if key in self.options and self.options[key][1]["e"] >= now}
-        result = set(self.future.values()) | valid_pins
+        result = set(self.future.values()) | self.valid_pins(pins, now)
         if len(result) > MAX_TOKENS:
             raise ValueError("Pinned contracts exceed the recorder subscription limit")
         wings = []
@@ -255,6 +261,7 @@ async def forward_research(args):
     if not args.forward_report:
         yield None
         return
+    args.forward_report.with_suffix(args.forward_report.suffix + ".final").unlink(missing_ok=True)
     try:
         child = await asyncio.create_subprocess_exec("php", "-d", "memory_limit=384M",
             str(Path(__file__).resolve().parents[1] / "research.php"), "--stream=php://stdin",
@@ -264,21 +271,11 @@ async def forward_research(args):
         yield None
         return
     try:
-        try:
-            if args.output.exists():
-                with gzip.open(args.output, "rb") as previous:
-                    while chunk := previous.read(65536):
-                        child.stdin.write(chunk)
-                        await asyncio.wait_for(child.stdin.drain(), 2)
-        except (OSError, EOFError, TimeoutError):
-            child.stdin.close()
-            yield None
-        else:
-            yield child.stdin
+        yield child.stdin
     finally:
         child.stdin.close()
         try:
-            await asyncio.wait_for(child.wait(), 3)
+            await asyncio.wait_for(child.wait(), 5)
         except TimeoutError:
             child.kill()
             await child.wait()
@@ -313,14 +310,30 @@ async def record(args):
 
 async def capture(args, plan, compressed, forward, url, user, auth, end,
                   SFeedScrip, SFeedWebSocket, WsToken, NotConnectedError):
+    status_path = args.output.parent / f"research-capture-{plan['day']}.json"
+    previous = []
+    if compressed and args.output.exists():
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        if status["bytes"] != args.output.stat().st_size or not status["sealed"]:
+            raise RuntimeError("Previous capture could not be verified")
+        previous = status["phases"]
+
+    phase = {"start": int(time.time()), "end": None, "cutoff": int(end)}
+
+    def save_status(sealed, size):
+        staged = status_path.with_suffix(".tmp")
+        staged.write_text(json.dumps({"sealed": sealed, "bytes": size, "phases": [*previous, phase]}), encoding="utf-8")
+        staged.replace(status_path)
+
     with (args.output.open("ab") if compressed else args.output.open("x", encoding="utf-8")) as handle:
-        output = Capture(handle, forward) if compressed else handle
+        output = Capture(handle) if compressed else handle
         recorder = Recorder(plan["indices"], output, args.strikes_each_side)
         futures_by_key = {key: name for name, key in recorder.future.items()}
         market_open = datetime.fromisoformat(plan["day"] + "T09:15:00").replace(tzinfo=IST).timestamp()
         futures_stats = {name: {"subscribed": 0, "accepted": 0} for name in recorder.future}
         if compressed:
             output.future_diagnostics = futures_stats
+            save_status(False, output.written)
         ws = SFeedWebSocket(url=url, user=user, auth=auth)
 
         def reset():
@@ -331,35 +344,81 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
         ws.on_disconnect = reset
         async with ws:
             subscribed = set()
+            sent_at = {}
+            pending = None
+            forward_lagging = args.forward_report is not None
+
+            def track_pending(stage, at, quote_ts=None):
+                event = {"stage": stage, "symbol": pending["symbol"], "signal_ts": pending["signal_ts"],
+                         "signal_at": pending["signal_at"], "published_at": pending["published_at"], "at": at,
+                         "subscription_at": sent_at.get(pending["token"]), "quote_ts": quote_ts}
+                recorder.output.write(json.dumps({"ts": int(at), "idx": {}, "research_stream": SOURCE,
+                                                  "research_pending_quote": event}) + "\n")
+
+            async def flush_capture():
+                while True:
+                    await asyncio.sleep(0.25)
+                    output.publish()
 
             async def update_subscriptions():
-                nonlocal subscribed
+                nonlocal subscribed, pending, forward_lagging
+                next_refresh = 0
                 while time.time() < end:
+                    now = int(time.time())
                     pins = json.loads(args.pins.read_text(encoding="utf-8")) if args.pins and args.pins.exists() else []
                     budget = plan.get("premium_budget", 8500)
+                    watch = None
+                    forward_lagging = args.forward_report is not None
                     if args.forward_report and args.forward_report.exists():
                         status = json.loads(args.forward_report.read_text(encoding="utf-8"))
-                        if 0 <= time.time() - status["as_of"] <= 30:
+                        forward_lagging = not 0 <= now - status["as_of"] <= MAX_QUOTE_AGE
+                        if 0 <= now - status["as_of"] <= 30:
                             budget = min(budget, status.get("available_capital", budget))
                             for item in status["watch"]:
                                 index, token = item.split("|", 1)
                                 if index in recorder.future:
                                     pins.append([recorder.future[index][0], token])
-                    wanted = recorder.wanted({tuple(pair) for pair in pins}, int(time.time()), budget)
+                            if status.get("pending") and status.get("published_at"):
+                                watch = status["pending"] | {"published_at": status["published_at"]}
+                                index, token = watch["key"].split("|", 1)
+                                if index in recorder.future:
+                                    watch["token"] = (recorder.future[index][0], token)
+                                else:
+                                    watch = None
+                    if watch is None or pending is None or watch["published_at"] != pending["published_at"]:
+                        pending = watch
+                        if pending is not None:
+                            track_pending("already_subscribed" if pending["token"] in subscribed else "watch_seen", time.time())
+                    active = recorder.valid_pins({tuple(pair) for pair in pins}, now)
+                    refresh = now >= next_refresh
+                    # Keep the existing broad chain until its normal refresh unless a pin needs space.
+                    wanted = subscribed | active
+                    if refresh or len(wanted) > MAX_TOKENS:
+                        wanted = recorder.wanted(active, now, budget)
                     try:
                         if subscribed - wanted:
                             await ws.unsubscribe_depth([WsToken(*key) for key in sorted(subscribed - wanted)])
+                            for key in subscribed - wanted:
+                                sent_at.pop(key, None)
                             subscribed &= wanted
                         if wanted - subscribed:
                             added = wanted - subscribed
+                            for key in added & futures_by_key.keys():
+                                stat = futures_stats[futures_by_key[key]]
+                                stat["requested"] = stat.get("requested", 0) + 1
                             await ws.subscribe_depth([WsToken(*key) for key in sorted(added)])
+                            sent_at.update(dict.fromkeys(added, time.time()))
+                            if pending and pending["token"] in added:
+                                track_pending("subscription_sent", sent_at[pending["token"]])
                             for key in added & futures_by_key.keys():
                                 futures_stats[futures_by_key[key]]["subscribed"] += 1
                             subscribed = wanted
+                        if refresh:
+                            next_refresh = now + REFRESH_SECONDS
                     except NotConnectedError:
                         # Let the SDK reconnect and restore its previous subscriptions.
                         pass
-                    await asyncio.sleep(REFRESH_SECONDS)
+                    await asyncio.sleep(1)
 
             async def receive():
                 async for message in ws:
@@ -374,13 +433,12 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
                         quote = normalize(message, now, futures_stats[index] if index is not None and now >= market_open else None)
                         if quote is not None:
                             if compressed:
-                                recorder.write_control(now, args.plan.parent)
+                                recorder.write_control(now, args.plan.parent, forward_lagging)
                             recorder.update(key, quote, now)
-                            if compressed and output.forward is not None:
-                                try:
-                                    await asyncio.wait_for(forward.drain(), 1)
-                                except (TimeoutError, ConnectionError):
-                                    output.forward = None
+                            if (pending and key == pending["token"] and not pending.get("observed")
+                                    and quote["quote_ts"] > pending["quote_ts"]):
+                                pending["observed"] = True
+                                track_pending("fresh_quote", time.time(), quote["quote_ts"])
 
             async def wait_for_stop():
                 while not (args.stop_file and args.stop_file.exists()):
@@ -388,6 +446,9 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
 
             tasks = {asyncio.create_task(update_subscriptions()), asyncio.create_task(receive()),
                      asyncio.create_task(wait_for_stop())}
+            if compressed:
+                tasks.add(asyncio.create_task(flush_capture()))
+            forward_task = asyncio.create_task(output.forward(args.output, forward)) if compressed and forward else None
             try:
                 done, _ = await asyncio.wait(tasks, timeout=max(0, end - time.time()),
                                              return_when=asyncio.FIRST_COMPLETED)
@@ -398,10 +459,25 @@ async def capture(args, plan, compressed, forward, url, user, auth, end,
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 if compressed:
-                    if sys.exc_info()[1] is None:
-                        output.write(json.dumps({"ts": int(time.time()), "research_stream": SOURCE, "idx": {},
-                                                 "research_future_diagnostics": futures_stats}) + "\n")
-                    output.publish()
+                    phase["end"] = int(time.time())
+                    complete = sys.exc_info()[1] is None and phase["end"] >= int(end) - 1
+                    if not complete:
+                        phase["incomplete"] = True
+                    try:
+                        if output.written < MAX_CAPTURE_BYTES - CAPTURE_FOOTER_BYTES:
+                            output.write(json.dumps({"ts": phase["end"], "research_stream": SOURCE, "idx": {},
+                                                     "research_capture_incomplete": not complete,
+                                                     "research_future_diagnostics": futures_stats}) + "\n")
+                            output.publish()
+                        save_status(True, output.written)
+                    finally:
+                        output.finished.set()
+                        output.updated.set()
+                        if forward_task is not None:
+                            try:
+                                await asyncio.wait_for(forward_task, 15)
+                            except (OSError, EOFError, TimeoutError):
+                                pass  # The archive is independent of the forward pipe.
 
 
 if __name__ == "__main__":

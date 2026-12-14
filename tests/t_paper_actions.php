@@ -134,6 +134,37 @@ checkCloud('shutdown checkpoint blocks the afternoon job or a same-day rerun',
     && paperActionsRestore($box, $state, "$root/stopped-recovery", $day, '400') === 'halted');
 checkCloud('an archive cannot be substituted for a different run',
     cloudRejects(fn() => paperActionsRestore($box, str_replace('-400-', '-401-', $state), "$root/wrong", $day)));
+
+$largeCapture = "$root/source/data/research_{$day}.jsonl.gz";
+$large = gzopen($largeCapture, 'wb1');
+for ($i = 0; $i < 70; $i++) gzwrite($large, random_bytes(1024 * 1024));
+gzclose($large);
+clearstatcache(true, $largeCapture);
+memory_reset_peak_usage();
+$baselineMemory = memory_get_usage(true);
+paperActionsPack($box, $state, $day, 0, "$root/source");
+paperActionsRestore($box, $state, "$root/large", $day);
+$recordingPeak = memory_get_peak_usage(true) - $baselineMemory;
+printf("Encrypted recording fixture: %d compressed bytes, %d additional peak PHP bytes\n", filesize($largeCapture), $recordingPeak);
+checkCloud('recording larger than the legacy checkpoint cap round-trips using bounded memory',
+    filesize($largeCapture) > 64 * 1024 * 1024 &&
+    $recordingPeak < 16 * 1024 * 1024 &&
+    hash_file('sha256', $largeCapture) === hash_file('sha256', "$root/large/data/research_{$day}.jsonl.gz"));
+mkdir("$root/missing-box");
+copy($box, "$root/missing-box/checkpoint.bin");
+checkCloud('missing recording blocks same-day restore while prior-day baseline state is still recoverable',
+    cloudRejects(fn() => paperActionsRestore("$root/missing-box/checkpoint.bin", $state, "$root/missing-feed", $day)) &&
+    !is_file("$root/missing-feed/data/engine_state.json") &&
+    paperActionsRestore("$root/missing-box/checkpoint.bin", $state, "$root/prior-feed", '2026-12-03') === 'prior');
+$encryptedRecording = fopen("$root/sfeed.bin", 'r+b');
+fseek($encryptedRecording, PAPER_RECORDING_CHUNK + 37);
+$original = fread($encryptedRecording, 1);
+fseek($encryptedRecording, -1, SEEK_CUR);
+fwrite($encryptedRecording, $original ^ "\x01");
+fclose($encryptedRecording);
+checkCloud('tampering with a recording chunk blocks same-day restore before engine state is written',
+    cloudRejects(fn() => paperActionsRestore($box, $state, "$root/corrupt", $day)) &&
+    !is_file("$root/corrupt/data/engine_state.json") && !is_file("$root/corrupt/data/research_{$day}.jsonl.gz"));
 putenv('KOTAK_PAPER_STATE_KEY=' . base64_encode(random_bytes(32)));
 checkCloud('the wrong key is rejected before any files are restored',
     cloudRejects(fn() => paperActionsRestore($box, $state, "$root/wrong-key", $day))

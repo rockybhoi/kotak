@@ -133,6 +133,17 @@ $sparse->observe(['SENSEX|1' => $q(29.9, 30, $late)], ['SENSEX' => ['quote_ts' =
 researchCheck('an executable quote after the deadline cannot retroactively fill a pending entry',
     $sparse->watchKey() === null && $sparse->report()['reserved_cash'] == 0
     && ($sparse->report()['rejections']['no timely fill at displayed price'] ?? 0) === 1);
+researchCheck('expiry diagnostics distinguish an absent in-window quote from a late quote',
+    ($sparse->report()['expired_entries'][0]['deadline_ts'] ?? null) === $late - 1 &&
+    ($sparse->report()['expired_entries'][0]['last_blocker'] ?? null) === 'no newer contract quote within deadline');
+$thin = new ResearchPortfolio($policy);
+$thin->offer($candidate, $ts);
+$thin->observe(['SENSEX|1' => $q(29.9, 30, $ts + 1, 19)],
+    ['SENSEX' => ['quote_ts' => $ts + 1, 'ltp' => 84500]], $ts + 1);
+$thin->observe([], [], $late);
+researchCheck('expiry diagnostics retain the last newer book rejection without filling a thin quote',
+    ($thin->report()['expired_entries'][0]['last_blocker'] ?? null) === 'newer book lacked whole-lot depth' &&
+    $thin->report()['metrics']['n'] === 0);
 $unified = new ResearchPortfolio($policy);
 $tooExpensive = array_replace($candidate, ['key' => 'SENSEX|2', 'limit' => 2000, 'score' => 4]);
 $sameSignal = array_replace($candidate, ['profile' => 'premium', 'score' => 1]);

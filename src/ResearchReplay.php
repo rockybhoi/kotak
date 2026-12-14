@@ -21,6 +21,10 @@ class ResearchReplay
         }
         if ($status !== 'messages recorded') $report = self::runDay($cfg, $baseline);
         $report['coverage']['websocket'] = $status;
+        $captureStatus = $cfg['data_folder'] . "/research-capture-$day.json";
+        if (is_file($captureStatus)) {
+            $report['coverage']['stream_archive'] = json_decode((string)file_get_contents($captureStatus), true);
+        }
         $forwardFile = $cfg['data_folder'] . "/research-forward-$day.json.final";
         $forward = is_file($forwardFile) ? json_decode((string)file_get_contents($forwardFile), true) : null;
         $report['coverage']['forward_rows'] = (int)($forward['coverage']['stream_rows'] ?? 0);
@@ -57,6 +61,16 @@ class ResearchReplay
                 fn($index) => $index . ' ' . $counts[$index], array_keys($counts)));
         }
         if (!empty($coverage['stream_capture_incomplete'])) $lines[] = 'WebSocket archive incomplete | further experimental entries blocked';
+        if (isset($coverage['stream_archive'])) {
+            $archive = $coverage['stream_archive'];
+            $phases = $archive['phases'] ?? [];
+            $gap = count($phases) === 2 ? max(0, $phases[1]['start'] - ($phases[0]['end'] ?? $phases[0]['cutoff'])) : null;
+            $incomplete = empty($archive['sealed']) || count($phases) !== 2 ||
+                array_filter($phases, fn($phase) => !empty($phase['incomplete']));
+            $lines[] = sprintf('WebSocket archive %s | %d bytes | handover gap %s',
+                $incomplete ? 'incomplete' : 'both phases sealed', $archive['bytes'] ?? 0,
+                $gap === null ? 'unverified' : $gap . 's between recorder processes');
+        }
         if (array_key_exists('forward_unified', $report)) {
             $forward = $report['forward_unified'];
             if ($forward === null) {
@@ -71,6 +85,10 @@ class ResearchReplay
                 $lines[] = isset($forward['brokerage'])
                     ? sprintf('Modeled brokerage %.2f | taxes and other fees %.2f', $forward['brokerage'], $forward['other_charges'])
                     : sprintf('Modeled charges %.2f', $m['charges'] ?? 0);
+                $pins = array_count_values(array_column($coverage['stream_pending_quotes'] ?? [], 'stage'));
+                $lines[] = sprintf('Unified pending watch | requested %d | already subscribed %d | sent %d | fresh %d | expired %d',
+                    $pins['watch_seen'] ?? 0, $pins['already_subscribed'] ?? 0, $pins['subscription_sent'] ?? 0,
+                    $pins['fresh_quote'] ?? 0, count($forward['expired_entries'] ?? []));
                 if ($attribution) $lines[] = 'Forward fills by strategy ' . implode(', ', array_map(
                     fn($name) => $name . ' ' . $attribution[$name], array_keys($attribution)));
             }
@@ -181,11 +199,26 @@ class ResearchReplay
         $indexOi = $contractOi = $prior = [];
         $streamFutures = array_fill_keys([...$cfg['eng_indices'], ...$cfg['research_additional_indices']], 0);
         $streamDiagnostics = [];
+        $pinDiagnostics = [];
         $rows = $streamRows = $chainRows = $duplicates = $lastTs = 0;
         $dates = [];
         $paused = false;
         $captureIncomplete = false;
         $nextProgress = 0;
+        $lastWatch = [[], null];
+        $publishProgress = static function (int $ts, int $rows, bool $marketRow) use (
+            $progress, $portfolios, &$lastWatch, &$nextProgress
+        ): void {
+            if ($progress === null) return;
+            $watch = array_map(fn(ResearchPortfolio $portfolio) => $portfolio->watchKey(), $portfolios);
+            $watch = array_values(array_unique(array_filter($watch)));
+            $state = [$watch, $portfolios['combined_new']->pendingWatch()];
+            if ($state !== $lastWatch || ($marketRow && $ts >= $nextProgress)) {
+                $lastWatch = $state;
+                $nextProgress = $ts + 5;
+                $progress($ts, $rows, $portfolios);
+            }
+        };
         foreach ($lines as $row) {
             $ts = $row['ts'];
             if ($ts < $lastTs) throw new InvalidArgumentException('Research recordings must be in receipt order.');
@@ -204,9 +237,13 @@ class ResearchReplay
             if ($stream && is_array($row['research_future_diagnostics'] ?? null)) {
                 $streamDiagnostics[] = ['ts' => $ts, 'indices' => $row['research_future_diagnostics']];
             }
+            if ($stream && is_array($row['research_pending_quote'] ?? null)) {
+                $pinDiagnostics[] = $row['research_pending_quote'];
+            }
             if ($stream && !empty($row['research_capture_incomplete'])) {
                 $captureIncomplete = true;
                 foreach ($portfolios as $portfolio) $portfolio->feedReset();
+                $publishProgress($ts, $streamRows, false);
                 continue;
             }
             if ($stream && array_key_exists('research_paused', $row)) {
@@ -217,12 +254,14 @@ class ResearchReplay
                         if (!empty($row['research_kill'])) $portfolio->emergencyExit();
                     }
                 }
+                $publishProgress($ts, $streamRows, false);
                 continue;
             }
             if ($stream && !empty($row['research_reset'])) {
                 $premiums = $underlying = $chains = $books = $lastScan = $lastStream = $dense = [];
                 $indexOi = $contractOi = [];
                 foreach ($portfolios as $portfolio) $portfolio->feedReset();
+                $publishProgress($ts, $streamRows, false);
                 continue;
             }
             $changed = [];
@@ -278,11 +317,10 @@ class ResearchReplay
                     $q['quote_ts'] >= ($books[$key]['quote_ts'] ?? 0)) $books[$key] = $q;
             }
             foreach ($portfolios as $portfolio) $portfolio->observe($books, $underlying, $ts);
-            if ($progress !== null && $ts >= $nextProgress && $stream && $row['idx']) {
-                $nextProgress = $ts + 5;
-                $progress($ts, $streamRows, $portfolios);
+            if ($paused || $captureIncomplete) {
+                if ($stream) $publishProgress($ts, $streamRows, (bool)$row['idx']);
+                continue;
             }
-            if ($paused || $captureIncomplete) continue;
             $best = $candidates = [];
             if ($closed) {
                 $markets = [];
@@ -408,10 +446,12 @@ class ResearchReplay
             }
             foreach ($best as $profile => $candidate) $portfolios[$profile]->offer($candidate, $ts);
             $portfolios['combined_new']->offerRanked($candidates, $ts);
+            if ($stream) $publishProgress($ts, $streamRows, (bool)$row['idx']);
         }
         return ['coverage' => ['rows' => $rows, 'chain_rows' => $chainRows,
             'stream_rows' => $streamRows, 'stream_futures_by_index' => $streamFutures, 'repeated_quotes' => $duplicates,
-            'stream_capture_incomplete' => $captureIncomplete, 'stream_future_diagnostics' => $streamDiagnostics],
+            'stream_capture_incomplete' => $captureIncomplete, 'stream_future_diagnostics' => $streamDiagnostics,
+            'stream_pending_quotes' => $pinDiagnostics],
             'profiles' => array_map(fn($portfolio) => $portfolio->report(), $portfolios)];
     }
 }
