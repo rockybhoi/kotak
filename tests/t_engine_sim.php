@@ -8,7 +8,11 @@ putenv('KOTAK_PAPER_CAPITAL=20000');
 $cfg = testConfig();
 putenv($previousCapital === false ? 'KOTAK_PAPER_CAPITAL' : 'KOTAK_PAPER_CAPITAL=' . $previousCapital);
 $cfg['paper_trade'] = true;
-$day = date('Y-m-d'); $off = 315511200; $expTs = strtotime("$day +3 days");
+$day = date('N') === '2' ? date('Y-m-d') : date('Y-m-d', strtotime('next Tuesday'));
+$cfg['calendar_from'] = date('Y-m-d', strtotime("$day -7 days"));
+$cfg['calendar_through'] = $day;
+$cfg['market_holidays'] = [];
+$off = 315511200; $expTs = strtotime("$day +3 days");
 $rows = [['pSymbol', 'pTrdSymbol', 'pSymbolName', 'pInstType', 'pOptionType', 'dStrikePrice;', 'lExpiryDate', 'lLotSize']];
 $rows[] = ['5001', 'NIFTYFUT', 'NIFTY', 'FUTIDX', 'XX', '-1', $expTs + 20 * 86400 - $off, '65'];
 $meta = []; $tok = 6000;
@@ -16,14 +20,14 @@ foreach ([$expTs, $expTs + 7 * 86400] as $e) for ($k = -14; $k <= 14; $k++) fore
     $K = 24000 + $k * 50; $tok++; $meta[(string)$tok] = [$K, $t, $e];
     $rows[] = [(string)$tok, "NIFTY{$e}{$K}{$t}", 'NIFTY', 'OPTIDX', $t, (string)($K * 100), $e - $off, '65'];
 }
-$fh = fopen("{$cfg['csv_folder']}/nse_fo_$day.csv", 'w');
+$fh = fopen("{$cfg['csv_folder']}/nse_fo_fixture.csv", 'w');
 foreach ($rows as $i => $row) fputcsv($fh, [...$row, $i ? 'nse_fo' : 'pExchSeg']);
 fclose($fh);
 
 class SimApi implements MarketDataBroker, OrderBroker {
     public int $ts = 0; public float $F = 24000; public array $meta; public string $csv = ""; public array $orders = [];
-    public function __construct($c, $meta) { $this->meta = $meta; $this->csv = $c['csv_folder']; }
-    public function downloadMasterCsv($seg) { return $this->csv . "/{$seg}_" . date('Y-m-d') . '.csv'; }
+    public function __construct($c, $meta, private int $sessionOffset) { $this->meta = $meta; $this->csv = $c['csv_folder']; }
+    public function downloadMasterCsv($seg) { return $this->csv . "/{$seg}_fixture.csv"; }
     public function placeOrder($s, $q, $tt, $ot = 'MKT', $pr = '0', $tp = '0', $seg = 'nse_cm') { $this->orders[] = "$tt $ot $q $s @$pr trig$tp"; return ['nOrdNo' => 'P' . count($this->orders)]; }
     public function getOrderDetail($id): ?array { throw new LogicException('Paper execution must not query the order book.'); }
     public function cancelOrder($id) { return ['stat' => 'Ok']; }
@@ -31,7 +35,13 @@ class SimApi implements MarketDataBroker, OrderBroker {
     public function getQuotes($seg, array $tokens, $kind = 'ltp'): array {
         $out = [];
         foreach ($tokens as $t) {
-            if ($t == '5001') { $out[$t] = ['exchange_token' => $t, 'ltp' => (string)round($this->F, 2), 'volume' => (string)(int)($this->ts / 60 * 9000 * (1 + 0.5 * sin($this->ts / 900))), 'ohlc' => ['open' => '24000', 'high' => '24050', 'low' => '23950', 'close' => '24000']]; continue; }
+            if ($t == '5001') {
+                $fixtureTime = $this->ts - $this->sessionOffset;
+                $out[$t] = ['exchange_token' => $t, 'ltp' => (string)round($this->F, 2),
+                    'volume' => (string)(int)($fixtureTime / 60 * 9000 * (1 + 0.5 * sin($fixtureTime / 900))),
+                    'ohlc' => ['open' => '24000', 'high' => '24050', 'low' => '23950', 'close' => '24000']];
+                continue;
+            }
             [$K, $ty, $e] = $this->meta[(string)$t];
             $T = OptionGreeksEngine::yearsToExpiry($e, $this->ts);
             $px = max(0.5, OptionGreeksEngine::price($this->F, $K, $T, 0.065, 0.15, $ty === 'CE'));
@@ -42,7 +52,8 @@ class SimApi implements MarketDataBroker, OrderBroker {
         return $out;
     }
 }
-$api = new SimApi($cfg, $meta);
+// Preserve the synthetic volume waveform across wall-clock days while keeping master expiries in the future.
+$api = new SimApi($cfg, $meta, strtotime($day) - strtotime('2026-12-15'));
 $log = new TradingLogger($cfg, 'sim', true);
 $master = new InstrumentMasterService($api, $cfg); $master->load(['NIFTY'], $log);
 $names = ['NIFTY'];
