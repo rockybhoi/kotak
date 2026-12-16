@@ -85,6 +85,17 @@ try {
 } catch (InvalidArgumentException $e) {
     checkRuntime('paper allocation above the reference ceiling is blocked', true);
 }
+$previousMode = getenv('KOTAK_EXECUTION_MODE');
+putenv('KOTAK_EXECUTION_MODE=live');
+try {
+    testConfig();
+    throw new LogicException('Live execution selection should have been rejected');
+} catch (RuntimeException $error) {
+    if ($error->getMessage() !== 'KOTAK_EXECUTION_MODE must be paper. Live execution is disabled.') throw $error;
+    echo "PASS centralized configuration rejects live activation\n";
+} finally {
+    putenv($previousMode === false ? 'KOTAK_EXECUTION_MODE' : 'KOTAK_EXECUTION_MODE=' . $previousMode);
+}
 $cfg = testConfig();
 $cfg['totp_secret'] = 'JBSWY3DPEHPK3PXP';
 $cfg['min_call_gap'] = 0;

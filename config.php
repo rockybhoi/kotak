@@ -22,6 +22,11 @@ $credentials = $configCredentials ?? (static function (): array {
     return $values;
 })();
 
+// This release accepts only paper execution. Selecting live fails before credentials or orders are used.
+$executionMode = getenv('KOTAK_EXECUTION_MODE');
+$executionMode = $executionMode === false || $executionMode === '' ? 'paper' : $executionMode;
+if ($executionMode !== 'paper') throw new RuntimeException('KOTAK_EXECUTION_MODE must be paper. Live execution is disabled.');
+
 $paperBrokerage = getenv('KOTAK_PAPER_OPTION_BROKERAGE');
 $paperBrokerage = $paperBrokerage === false || $paperBrokerage === '' ? 20.0 : filter_var($paperBrokerage, FILTER_VALIDATE_FLOAT);
 if ($paperBrokerage === false || !is_finite($paperBrokerage) || $paperBrokerage < 0) {
@@ -34,7 +39,8 @@ if ($paperCapital === false) throw new RuntimeException('Invalid KOTAK_PAPER_CAP
 
 $cfg = $credentials + [
     // ---------- Global ----------
-    'paper_trade'          => true,    // This build requires paper mode
+    'execution_mode'       => $executionMode,
+    'paper_trade'          => true,    // Independent runtime and broker guards also require paper mode
     'legacy_paper_strategy' => null,   // One explicitly selected legacy PHP filename, for isolated validation
     'total_capital'        => 20000,   // Reference capital and ceiling for proportional paper limits
     'max_daily_loss'       => 1500,    // sabhi bots ka combined net loss limit (shared ledger)

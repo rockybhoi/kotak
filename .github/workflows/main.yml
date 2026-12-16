@@ -17,6 +17,10 @@ on:
           - preflight
           - run
           - export
+      telegram_diagnostic:
+        description: Send a labeled Telegram diagnostic during offline preflight
+        type: boolean
+        default: false
       dispatch_source:
         description: Optional scheduler label for run logs
         type: choice
@@ -61,6 +65,13 @@ jobs:
       - run: sh tests/run_all.sh
       - run: node --test scheduler/worker.test.mjs
       - run: python3 -B -m unittest discover -s research -p test_sfeed.py
+      - name: Notify Telegram that tests blocked scheduled trading
+        if: failure() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.mode == 'auto' || inputs.mode == 'run')))
+        env:
+          PAPER_PHASE: tests
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: bash .github/scripts/paper-session.sh notify
 
   morning:
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode != 'export'))
@@ -106,6 +117,12 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: bash .github/scripts/paper-session.sh check
+      - name: Check Telegram delivery without starting the engine
+        if: env.PAPER_PHASE == 'morning' && inputs.mode == 'preflight' && inputs.telegram_diagnostic
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: php .github/scripts/telegram-diagnostic.php
       - name: Install optional research feed
         if: steps.prepare.outputs.start != '' && vars.KOTAK_RESEARCH_SFEED == '1'
         id: sfeed

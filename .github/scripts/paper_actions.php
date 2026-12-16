@@ -235,6 +235,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME']) === __FILE__) {
                     (getenv('PAPER_PREPARE_RESULT') === 'failure' || getenv('PAPER_CHECK_RESULT') === 'failure')
                     ? 'PAPER afternoon blocked. Morning checkpoint or trading-day risk state could not be verified.'
                     : 'PAPER workflow phase failed. Review its state before restarting.';
+                if (getenv('PAPER_PHASE') === 'tests') $message = 'PAPER trading did not start because automated workflow tests failed.';
                 $link = (string)getenv('GITHUB_SERVER_URL') . '/' . getenv('GITHUB_REPOSITORY') . '/actions/runs/' . getenv('GITHUB_RUN_ID');
                 $identity = date('Y-m-d H:i:s') . ' IST | paper-session.sh/' . getenv('PAPER_PHASE')
                     . ' | adaptive-options-v3/baseline';
